@@ -20,6 +20,7 @@ object DxfReader {
 
         val pairs = ArrayList<DxfPair>(text.length / 10)
         var pos = 0
+        var lineNo = 0
         val len = text.length
         fun nextLine(): String? {
             if (pos >= len) return null
@@ -29,16 +30,36 @@ object DxfReader {
             if (end > pos && text[end - 1] == '\r') end--
             val s = text.substring(pos, end)
             pos = e + 1
+            lineNo++
             return s
         }
+        var badLines = 0
+        var firstBad = ""
         while (true) {
             val c = nextLine() ?: break
             val ct = c.trim()
             if (ct.isEmpty()) continue
-            val code = ct.toIntOrNull() ?: throw IOException("This file is not a valid DXF drawing.")
+            val code = ct.toIntOrNull()
+            if (code == null) {
+                // Usually a text value that contains a line break: join it back onto the previous value.
+                if (pairs.isEmpty()) {
+                    throw IOException("This file is not a DXF drawing (line 1 starts with \"${ct.take(40)}\").")
+                }
+                badLines++
+                if (firstBad.isEmpty()) firstBad = "line $lineNo: \"${ct.take(40)}\""
+                if (badLines > 5000) {
+                    throw IOException("This DXF file is damaged or in an unknown format (first problem at $firstBad).")
+                }
+                val last = pairs.removeAt(pairs.size - 1)
+                pairs.add(DxfPair(last.code, last.value + "\n" + c))
+                continue
+            }
             val v = nextLine() ?: break
             pairs.add(DxfPair(code, v))
             if (code == 0 && v.trim() == "EOF") break
+        }
+        if (pairs.none { it.code == 0 && it.value.trim() == "SECTION" }) {
+            throw IOException("No drawing data found in this file" + (if (firstBad.isNotEmpty()) " (first problem at $firstBad)." else "."))
         }
         if (pairs.isEmpty()) throw IOException("The file is empty.")
 
