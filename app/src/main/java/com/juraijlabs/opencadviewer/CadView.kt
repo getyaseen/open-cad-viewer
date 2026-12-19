@@ -87,7 +87,7 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
         val d = doc ?: run { batch = null; invalidate(); return }
         val b = Batch()
         for (e in d.entities) {
-            if (e.paper) continue
+            if (d.hidden(e)) continue
             if (!d.layer(e.layerName).visible) continue
             for (p in d.primsOf(e)) {
                 if (!p.layer.visible) continue
@@ -395,7 +395,7 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
         var best = tol.toDouble()
         var found: Entity? = null
         for (e in d.entities) {
-            if (e.paper || !d.layer(e.layerName).visible) continue
+            if (d.hidden(e) || !d.layer(e.layerName).visible) continue
             for (pr in d.primsOf(e)) {
                 if (!pr.layer.visible) continue
                 val dist = when (pr) {

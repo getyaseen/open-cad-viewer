@@ -141,7 +141,14 @@ class MainActivity : AppCompatActivity() {
             R.id.m_open -> pickFile()
             R.id.m_layers -> showLayers()
             R.id.m_fit -> cad.fit()
-            R.id.m_save -> if (cad.doc != null) saveDoc.launch(baseName() + ".dxf") else toastNoDoc()
+            R.id.m_save -> {
+                val d = cad.doc
+                when {
+                    d == null -> toastNoDoc()
+                    d.readOnlyReason != null -> status.text = d.readOnlyReason
+                    else -> saveDoc.launch(baseName() + ".dxf")
+                }
+            }
             R.id.m_png -> shareImage()
             R.id.m_pdf -> sharePdf()
             R.id.m_bg -> cad.darkBg = !cad.darkBg
@@ -206,15 +213,15 @@ class MainActivity : AppCompatActivity() {
     private fun parse(file: File, fromDwg: Boolean) {
         try {
             val doc = DxfReader.read(file)
-            for (e in doc.entities) if (!e.paper) doc.primsOf(e)
-            val count = doc.entities.count { !it.paper }
+            for (e in doc.entities) if (!doc.hidden(e)) doc.primsOf(e)
+            val count = doc.entities.count { !doc.hidden(it) }
             runOnUiThread {
                 setBusy(false)
                 empty.visibility = View.GONE
                 cad.setDocument(doc)
                 updateTitle()
                 val u = if (doc.unitName.isEmpty()) "" else " • units ${doc.unitName}"
-                status.text = "$count objects • AutoCAD ${doc.versionLabel}$u"
+                status.text = "$count objects${doc.info} • AutoCAD ${doc.versionLabel}$u"
             }
         } catch (e: OutOfMemoryError) {
             fail("This drawing is too large to open on this phone.")

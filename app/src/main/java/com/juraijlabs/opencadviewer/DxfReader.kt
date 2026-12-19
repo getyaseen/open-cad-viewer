@@ -178,7 +178,8 @@ object DxfReader {
             ox = (mn[0] + mx[0]) / 2
             oy = (mn[1] + mx[1]) / 2
         } else {
-            val first = entities.firstOrNull { !it.paper && it.subs[0].has(10) }
+            val msb = blocks.entries.firstOrNull { it.key.equals("*Model_Space", true) }?.value?.entities ?: emptyList()
+            val first = (entities.filter { !it.paper } + msb + entities).firstOrNull { it.subs[0].has(10) }
             if (first != null) { ox = first.subs[0].d(10); oy = first.subs[0].d(20) }
         }
 
@@ -190,10 +191,28 @@ object DxfReader {
         }
         if (handSeed <= maxH) handSeed = maxH + 1
 
-        return CadDocument(
+        val doc = CadDocument(
             pairs, version, layers, blocks, entities, entStart, entEnd,
             handSeedIdx, handSeed, layerEnd, layer0, msOwner, units, ox, oy, cs
         )
+        val model = entities.count { !it.paper }
+        val paper = entities.size - model
+        val msBlock = blocks.entries.firstOrNull { it.key.equals("*Model_Space", true) }?.value
+        when {
+            model > 0 -> if (paper > 0) doc.info = " (+$paper in layouts)"
+            msBlock != null && msBlock.entities.isNotEmpty() -> {
+                // Some converters store the drawing inside the *Model_Space block instead of ENTITIES.
+                doc.entities = ArrayList(msBlock.entities)
+                doc.info = " (from the model block)"
+                doc.readOnlyReason = "This drawing's layout can't be saved back as DXF yet. You can still view, measure and share it."
+            }
+            paper > 0 -> {
+                doc.showPaper = true
+                doc.info = " (layout view: model space is empty)"
+            }
+            else -> doc.info = " • ${blocks.size} blocks, ${pairs.size} groups, sections: ${if (entStart < 0) "no ENTITIES" else "ENTITIES empty"}"
+        }
+        return doc
     }
 
     private fun ok(p: DoubleArray) = p.all { it.isFinite() && abs(it) < 1e12 }

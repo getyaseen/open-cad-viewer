@@ -70,6 +70,13 @@ class CadDocument(
     /** Layers created in the app (name -> colour) that must be added to the LAYER table on save. */
     val addedLayers = LinkedHashMap<String, Int>()
     var modified = false
+    /** True when the drawing has nothing in model space, so layout (paper space) objects are shown instead. */
+    var showPaper = false
+    /** Set when the drawing is shown in a way that can't be saved back safely. */
+    var readOnlyReason: String? = null
+    /** Short description of where the objects came from, for the status line. */
+    var info = ""
+    fun hidden(e: Entity) = e.paper && !showPaper
     val base: Mat2 = Mat2.t(-originX, -originY)
     private val builder = PrimBuilder(this)
 

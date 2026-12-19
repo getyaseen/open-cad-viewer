@@ -18,7 +18,7 @@ class PrimBuilder(private val doc: CadDocument) {
 
     fun build(e: Entity): List<Prim> {
         out = ArrayList()
-        if (e.paper) return out
+        if (doc.hidden(e)) return out
         try {
             emit(e.subs, doc.base, null, null, 0)
         } catch (ignored: Throwable) {
