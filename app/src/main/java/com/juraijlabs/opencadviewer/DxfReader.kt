@@ -1,0 +1,245 @@
+package com.juraijlabs.opencadviewer
+
+import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import kotlin.math.abs
+
+object DxfReader {
+
+    fun read(file: File): CadDocument {
+        val bytes = file.readBytes()
+        if (bytes.size >= 18 && String(bytes, 0, 18, Charsets.ISO_8859_1) == "AutoCAD Binary DXF") {
+            throw IOException("Binary DXF files are not supported yet. Please save the drawing as ASCII DXF or DWG.")
+        }
+        val (decoded, cs) = decode(bytes)
+        val text = if (decoded.startsWith("\uFEFF")) decoded.substring(1) else decoded
+
+        val pairs = ArrayList<DxfPair>(text.length / 10)
+        var pos = 0
+        val len = text.length
+        fun nextLine(): String? {
+            if (pos >= len) return null
+            var e = text.indexOf('\n', pos)
+            if (e < 0) e = len
+            var end = e
+            if (end > pos && text[end - 1] == '\r') end--
+            val s = text.substring(pos, end)
+            pos = e + 1
+            return s
+        }
+        while (true) {
+            val c = nextLine() ?: break
+            val ct = c.trim()
+            if (ct.isEmpty()) continue
+            val code = ct.toIntOrNull() ?: throw IOException("This file is not a valid DXF drawing.")
+            val v = nextLine() ?: break
+            pairs.add(DxfPair(code, v))
+            if (code == 0 && v.trim() == "EOF") break
+        }
+        if (pairs.isEmpty()) throw IOException("The file is empty.")
+
+        var version = "AC1009"
+        var handSeedIdx = -1
+        var handSeed = 0L
+        var units = 0
+        var extMin: DoubleArray? = null
+        var extMax: DoubleArray? = null
+        val layers = LinkedHashMap<String, Layer>()
+        var layerEnd = -1
+        var layer0: List<DxfPair>? = null
+        var msOwner: String? = null
+        val blocks = HashMap<String, Block>()
+        var entities = ArrayList<Entity>()
+        var entStart = -1
+        var entEnd = -1
+
+        val n = pairs.size
+        var i = 0
+        while (i < n) {
+            val p = pairs[i]
+            if (p.code == 0 && p.value.trim() == "SECTION" && i + 1 < n) {
+                val name = pairs[i + 1].value.trim()
+                i += 2
+                when (name) {
+                    "HEADER" -> {
+                        while (i < n && !isEnd(pairs[i])) {
+                            val q = pairs[i]
+                            if (q.code == 9 && i + 1 < n) {
+                                when (q.value.trim()) {
+                                    "\$ACADVER" -> version = pairs[i + 1].value.trim()
+                                    "\$HANDSEED" -> {
+                                        handSeedIdx = i + 1
+                                        handSeed = pairs[i + 1].value.trim().toLongOrNull(16) ?: 0L
+                                    }
+                                    "\$INSUNITS" -> units = pairs[i + 1].value.trim().toIntOrNull() ?: 0
+                                    "\$EXTMIN" -> extMin = readPt(pairs, i + 1)
+                                    "\$EXTMAX" -> extMax = readPt(pairs, i + 1)
+                                }
+                            }
+                            i++
+                        }
+                    }
+                    "TABLES" -> {
+                        while (i < n && !isEnd(pairs[i])) {
+                            val q = pairs[i]
+                            if (q.code == 0 && q.value.trim() == "TABLE") {
+                                val tname = if (i + 1 < n && pairs[i + 1].code == 2) pairs[i + 1].value.trim() else ""
+                                i++
+                                while (i < n && pairs[i].code != 0) i++
+                                while (i < n && !isEndTab(pairs[i]) && !isEnd(pairs[i])) {
+                                    val st = i
+                                    val etype = pairs[i].value.trim()
+                                    i++
+                                    while (i < n && pairs[i].code != 0) i++
+                                    val entry = pairs.subList(st, i)
+                                    val sub = Sub(etype, entry)
+                                    if (tname == "LAYER" && etype == "LAYER") {
+                                        val nm = sub.s(2)?.trim()
+                                        if (nm != null) {
+                                            val c = sub.i(62, 7)
+                                            val fl = sub.i(70)
+                                            val tc = sub.s(420)?.trim()?.toIntOrNull()?.let { it or 0xFF000000.toInt() }
+                                            val aci = abs(c).let { if (it == 0) 7 else it }
+                                            layers[nm] = Layer(nm, aci, tc, c >= 0 && (fl and 1) == 0)
+                                            if (nm == "0") layer0 = entry
+                                        }
+                                    } else if (tname == "BLOCK_RECORD" && etype == "BLOCK_RECORD") {
+                                        if (sub.s(2)?.trim()?.equals("*Model_Space", ignoreCase = true) == true) {
+                                            msOwner = sub.s(5)?.trim()
+                                        }
+                                    }
+                                }
+                                if (i < n && isEndTab(pairs[i])) {
+                                    if (tname == "LAYER") layerEnd = i
+                                    i++
+                                }
+                            } else i++
+                        }
+                    }
+                    "BLOCKS" -> {
+                        while (i < n && !isEnd(pairs[i])) {
+                            val q = pairs[i]
+                            if (q.code == 0 && q.value.trim() == "BLOCK") {
+                                val st = i
+                                i++
+                                while (i < n && pairs[i].code != 0) i++
+                                val hdr = Sub("BLOCK", pairs.subList(st, i))
+                                val bname = hdr.s(2)?.trim() ?: ""
+                                val r = readEntities(pairs, i) { t -> t == "ENDBLK" || t == "ENDSEC" }
+                                i = r.second
+                                blocks[bname] = Block(bname, hdr.d(10), hdr.d(20), r.first)
+                                if (i < n && pairs[i].value.trim() == "ENDBLK") i++
+                            } else i++
+                        }
+                    }
+                    "ENTITIES" -> {
+                        entStart = i
+                        val r = readEntities(pairs, i) { t -> t == "ENDSEC" }
+                        entities = r.first
+                        i = r.second
+                        entEnd = i
+                    }
+                    else -> while (i < n && !isEnd(pairs[i])) i++
+                }
+            } else i++
+        }
+
+        // Origin: centre of the drawing, so float coordinates stay precise on big site plans.
+        var ox = 0.0
+        var oy = 0.0
+        val mn = extMin
+        val mx = extMax
+        if (mn != null && mx != null && ok(mn) && ok(mx) && mx[0] >= mn[0] && mx[1] >= mn[1]) {
+            ox = (mn[0] + mx[0]) / 2
+            oy = (mn[1] + mx[1]) / 2
+        } else {
+            val first = entities.firstOrNull { !it.paper && it.subs[0].has(10) }
+            if (first != null) { ox = first.subs[0].d(10); oy = first.subs[0].d(20) }
+        }
+
+        // Make sure new handles never collide with existing ones.
+        var maxH = 0L
+        for (q in pairs) if (q.code == 5 || q.code == 105) {
+            val h = q.value.trim().toLongOrNull(16) ?: continue
+            if (h > maxH) maxH = h
+        }
+        if (handSeed <= maxH) handSeed = maxH + 1
+
+        return CadDocument(
+            pairs, version, layers, blocks, entities, entStart, entEnd,
+            handSeedIdx, handSeed, layerEnd, layer0, msOwner, units, ox, oy, cs
+        )
+    }
+
+    private fun ok(p: DoubleArray) = p.all { it.isFinite() && abs(it) < 1e12 }
+
+    private fun isEnd(p: DxfPair) = p.code == 0 && p.value.trim() == "ENDSEC"
+    private fun isEndTab(p: DxfPair) = p.code == 0 && p.value.trim() == "ENDTAB"
+
+    private fun readPt(pairs: List<DxfPair>, from: Int): DoubleArray? {
+        var x: Double? = null
+        var y: Double? = null
+        var k = from
+        while (k < pairs.size && k < from + 4) {
+            val q = pairs[k]
+            if (q.code == 10) x = q.value.trim().toDoubleOrNull()
+            if (q.code == 20) y = q.value.trim().toDoubleOrNull()
+            if (q.code == 9 || q.code == 0) break
+            k++
+        }
+        return if (x != null && y != null) doubleArrayOf(x, y) else null
+    }
+
+    /** Reads entities from [from] until a code-0 pair whose value matches [stop]. Returns (list, index of stop pair). */
+    private fun readEntities(pairs: List<DxfPair>, from: Int, stop: (String) -> Boolean): Pair<ArrayList<Entity>, Int> {
+        val n = pairs.size
+        val list = ArrayList<Entity>()
+        var i = from
+        while (i < n && pairs[i].code != 0) i++
+        while (i < n) {
+            val p = pairs[i]
+            val type = p.value.trim()
+            if (p.code == 0 && stop(type)) break
+            var j = i + 1
+            var hasAttribs = false
+            while (j < n && pairs[j].code != 0) {
+                if (pairs[j].code == 66 && pairs[j].value.trim() == "1") hasAttribs = true
+                j++
+            }
+            if (type == "POLYLINE" || (type == "INSERT" && hasAttribs)) {
+                var k = j
+                while (k < n) {
+                    val t = pairs[k].value.trim()
+                    if (t == "SEQEND") {
+                        k++
+                        while (k < n && pairs[k].code != 0) k++
+                        break
+                    } else if (t == "VERTEX" || t == "ATTRIB") {
+                        k++
+                        while (k < n && pairs[k].code != 0) k++
+                    } else break
+                }
+                j = k
+            }
+            list.add(Entity(pairs.subList(i, j)))
+            i = j
+        }
+        return Pair(list, i)
+    }
+
+    private fun decode(b: ByteArray): Pair<String, Charset> {
+        val dec = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        return try {
+            Pair(dec.decode(ByteBuffer.wrap(b)).toString(), Charsets.UTF_8)
+        } catch (e: CharacterCodingException) {
+            val cp = Charset.forName("windows-1252")
+            Pair(String(b, cp), cp)
+        }
+    }
+}
