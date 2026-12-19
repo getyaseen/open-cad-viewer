@@ -29,7 +29,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/cpp/libredwg
-          key: libredwg-0.13.3-${{ hashFiles('scripts/build-libredwg.sh') }}
+          key: libredwg-git-${{ hashFiles('scripts/build-libredwg.sh') }}
 
       - name: Build LibreDWG for Android
         run: bash scripts/build-libredwg.sh

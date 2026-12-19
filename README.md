@@ -21,7 +21,7 @@ Not in v1 yet: paper-space layouts, pattern hatches, MULTILEADER, 3D meshes, sav
 
 The APK is built by GitHub Actions: **Actions → Build APK → Run workflow**. When it finishes, download `OpenCadViewer-apk` from the run page.
 
-The workflow cross-compiles LibreDWG 0.13.3 for `arm64-v8a` and `armeabi-v7a` (`scripts/build-libredwg.sh`) and caches it, so later builds are faster.
+The workflow cross-compiles a pinned recent LibreDWG commit (needed for AutoCAD 2007–2009 files) for `arm64-v8a` and `armeabi-v7a` (`scripts/build-libredwg.sh`) and caches it, so later builds are faster.
 
 ## Licence
 
