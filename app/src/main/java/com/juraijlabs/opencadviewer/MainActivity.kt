@@ -166,6 +166,8 @@ class MainActivity : AppCompatActivity() {
             R.id.m_pdf -> sharePdf()
             R.id.m_bg -> cad.darkBg = !cad.darkBg
             R.id.m_recent -> showRecentDialog()
+            R.id.m_layouts -> showLayouts()
+            R.id.m_find -> findText()
             R.id.m_about -> showAbout()
             else -> return super.onOptionsItemSelected(item)
         }
@@ -234,9 +236,11 @@ class MainActivity : AppCompatActivity() {
                 setBusy(false)
                 empty.visibility = View.GONE
                 cad.setDocument(doc)
+                toolbar.subtitle = null
                 updateTitle()
                 val u = if (doc.unitName.isEmpty()) "" else " • units ${doc.unitName}"
-                status.text = "$count objects${doc.info} • AutoCAD ${doc.versionLabel}$u"
+                val lay = if (doc.layouts.isEmpty()) "" else " • ${doc.layouts.size} layout${if (doc.layouts.size == 1) "" else "s"} (⋮ → Layouts)"
+                status.text = "$count objects${doc.info} • AutoCAD ${doc.versionLabel}$u$lay"
             }
         } catch (e: OutOfMemoryError) {
             fail("This drawing is too large to open on this phone.")
@@ -331,14 +335,14 @@ class MainActivity : AppCompatActivity() {
         MaterialAlertDialogBuilder(this)
             .setTitle(title)
             .setView(box)
-            .setPositiveButton("Add") { _, _ -> cb(input.text.toString()) }
+            .setPositiveButton(if (title.startsWith("Find")) "Find" else "Add") { _, _ -> cb(input.text.toString()) }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
     private fun showAbout() {
         MaterialAlertDialogBuilder(this)
-            .setTitle("Open Cad Viewer 1.1")
+            .setTitle("Open Cad Viewer 1.2")
             .setMessage(
                 "View, measure, mark up and edit DWG and DXF drawings.\n\n" +
                     "Made by Juraij Labs\n\n" +
@@ -486,5 +490,50 @@ class MainActivity : AppCompatActivity() {
             .setItems(list.map { it.name }.toTypedArray()) { _, which -> openRecent(list[which]) }
             .setNegativeButton("Close", null)
             .show()
+    }
+    // ------------------------------------------------------------ layouts & find
+
+    private fun showLayouts() {
+        val d = cad.doc ?: run { toastNoDoc(); return }
+        if (d.layouts.isEmpty()) { status.text = "This drawing has no layouts, only model space"; return }
+        val names = (listOf("Model") + d.layouts.map { it.name }).toTypedArray()
+        val cur = cad.layout?.let { d.layouts.indexOf(it) + 1 } ?: 0
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Layouts")
+            .setSingleChoiceItems(names, cur) { dlg, which ->
+                dlg.dismiss()
+                setBusy(true)
+                val target = if (which == 0) null else d.layouts[which - 1]
+                // Building a big layout can take a moment; keep the screen responsive.
+                exec.execute {
+                    target?.let { d.layoutPrims(it) }
+                    runOnUiThread {
+                        setBusy(false)
+                        cad.showLayout(target)
+                        toolbar.subtitle = target?.name
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun findText() {
+        if (cad.doc == null) { toastNoDoc(); return }
+        askText("Find text") { q ->
+            val query = q.trim()
+            if (query.isEmpty()) return@askText
+            val found = cad.findText(query)
+            when (found.size) {
+                0 -> { status.text = "No text found for \"$query\"" }
+                1 -> cad.showFound(found[0].first, found[0].second)
+                else -> MaterialAlertDialogBuilder(this)
+                    .setTitle("${found.size}${if (found.size >= 200) "+" else ""} matches")
+                    .setItems(found.map { it.second.lines.joinToString(" ").take(70) }.toTypedArray()) { _, w ->
+                        cad.showFound(found[w].first, found[w].second)
+                    }
+                    .setNegativeButton("Close", null)
+                    .show()
+            }
+        }
     }
 }

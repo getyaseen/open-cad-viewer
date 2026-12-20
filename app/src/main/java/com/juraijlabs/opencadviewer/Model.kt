@@ -10,6 +10,23 @@ class DxfPair(val code: Int, val value: String)
 
 class Layer(val name: String, var aci: Int, var trueColor: Int?, var visible: Boolean) {
     val color: Int get() = trueColor ?: Aci.rgb(aci)
+    var linetype: String = "CONTINUOUS"
+}
+
+/** A paper-space viewport: shows part of model space, scaled, inside a rectangle on the sheet. */
+class Viewport(
+    val cx: Double, val cy: Double, val w: Double, val h: Double,
+    /** model-space point (world) at the centre of the viewport */
+    val mx: Double, val my: Double,
+    /** paper units per model unit */
+    val k: Double,
+    val frozen: Set<String>
+)
+
+/** A layout (paper space sheet). Its objects are drawn in paper units, without the model origin shift. */
+class Layout(val name: String, val order: Int, val entities: List<Entity>, val limits: DoubleArray?) {
+    var prims: List<Prim>? = null
+    var viewports: List<Viewport> = emptyList()
 }
 
 /** One DXF record (starts with a code-0 pair), e.g. a LINE, a VERTEX or an ATTRIB. */
@@ -70,6 +87,14 @@ class CadDocument(
     /** Layers created in the app (name -> colour) that must be added to the LAYER table on save. */
     val addedLayers = LinkedHashMap<String, Int>()
     var modified = false
+    /** Line type name (upper case) -> dash pattern (positive dash, negative gap, 0 dot). */
+    val ltypes = HashMap<String, DoubleArray>()
+    var ltscale = 1.0
+    /** Text style name (upper case) -> width factor. */
+    val styleWidth = HashMap<String, Double>()
+    val layouts = ArrayList<Layout>()
+    /** Layer handle -> name (viewports list frozen layers by handle). */
+    val layerHandles = HashMap<String, String>()
     /** True when the drawing has nothing in model space, so layout (paper space) objects are shown instead. */
     var showPaper = false
     /** Set when the drawing is shown in a way that can't be saved back safely. */
@@ -82,7 +107,35 @@ class CadDocument(
 
     fun layer(name: String): Layer = layers.getOrPut(name) { Layer(name, 7, null, true) }
 
-    fun primsOf(e: Entity): List<Prim> = e.prims ?: builder.build(e).also { e.prims = it }
+    fun primsOf(e: Entity): List<Prim> = e.prims ?: synchronized(builder) { builder.build(e, base, false) }.also { e.prims = it }
+
+    /** Builds a layout's sheet objects and finds its viewports (first use only). */
+    @Synchronized
+    fun layoutPrims(l: Layout): List<Prim> {
+        l.prims?.let { return it }
+        val out = ArrayList<Prim>()
+        val vps = ArrayList<Viewport>()
+        for (e in l.entities) {
+            val s = e.subs[0]
+            if (e.type == "VIEWPORT") {
+                // id 1 is the sheet itself; status 0 means the viewport is switched off
+                if (s.i(69, 2) > 1 && s.i(68, 1) != 0) {
+                    val vh = s.d(45)
+                    val h = s.d(41)
+                    if (vh > 0 && h > 0) {
+                        val frozen = HashSet<String>()
+                        for (q in s.p) if (q.code == 331) layerHandles[q.value.trim()]?.let { frozen.add(it) }
+                        vps.add(Viewport(s.d(10), s.d(20), s.d(40), h, s.d(17) + s.d(12), s.d(27) + s.d(22), h / vh, frozen))
+                    }
+                }
+                continue
+            }
+            out.addAll(synchronized(builder) { builder.build(e, Mat2.I, true) })
+        }
+        l.viewports = vps
+        l.prims = out
+        return out
+    }
 
     fun newHandle(): String {
         val h = handSeed
@@ -175,6 +228,9 @@ sealed class Prim(val layer: Layer, val color: Int)
 
 /** Polyline in local (origin-shifted) coordinates: x0,y0,x1,y1,... */
 class LinePrim(layer: Layer, color: Int, val pts: FloatArray, val snaps: FloatArray) : Prim(layer, color)
+
+/** Separate segments x0,y0,x1,y1,... (dashed lines, hatch patterns). */
+class SegPrim(layer: Layer, color: Int, val segs: FloatArray, val snaps: FloatArray) : Prim(layer, color)
 
 class FillPrim(layer: Layer, color: Int, val polys: List<FloatArray>) : Prim(layer, color)
 

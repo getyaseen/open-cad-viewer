@@ -9,6 +9,8 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
+import android.os.Build
+import android.widget.Magnifier
 import android.util.AttributeSet
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -58,6 +60,7 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
     private val measPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2 * dp; color = Color.rgb(255, 183, 77) }
     private val areaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = Color.argb(70, 255, 183, 77) }
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = Color.rgb(255, 183, 77) }
+    private val crossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.5f * dp; color = Color.rgb(0, 230, 118) }
     private val penPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2 * dp; color = Color.RED }
 
     private class Batch {
@@ -77,54 +80,107 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
 
     fun setDocument(d: CadDocument) {
         doc = d
+        layoutCur = null
         selection.clear(); undo.clear(); pts.clear(); stroke = null
         rebuild()
         if (width > 0) fit() else needFit = true
     }
 
-    /** Re-collects everything visible (call after layer changes or edits). */
-    fun rebuild() {
-        val d = doc ?: run { batch = null; invalidate(); return }
+    /** The layout being shown, or null for model space. */
+    private var layoutCur: Layout? = null
+    val layout: Layout? get() = layoutCur
+
+    fun showLayout(l: Layout?) {
+        layoutCur = l
+        selection.clear(); pts.clear(); stroke = null
+        rebuild()
+        fit()
+        hint()
+    }
+
+    private var modelBatch: Batch? = null
+    private var layoutBatch: Batch? = null
+    private val vpBatches = HashMap<Set<String>, Batch>()
+
+    private fun modelPrims(d: CadDocument, skip: Set<String>): Sequence<Prim> =
+        d.entities.asSequence()
+            .filter { !d.hidden(it) && d.layer(it.layerName).visible && it.layerName !in skip }
+            .flatMap { d.primsOf(it).asSequence() }
+
+    private fun makeBatch(prims: Sequence<Prim>, skip: Set<String>): Batch {
         val b = Batch()
-        for (e in d.entities) {
-            if (d.hidden(e)) continue
-            if (!d.layer(e.layerName).visible) continue
-            for (p in d.primsOf(e)) {
-                if (!p.layer.visible) continue
-                when (p) {
-                    is LinePrim -> {
-                        val fl = b.segs.getOrPut(p.color) { FloatList(4096) }
-                        val a = p.pts
-                        var k = 0
-                        while (k + 3 < a.size) {
-                            fl.add(a[k]); fl.add(a[k + 1]); fl.add(a[k + 2]); fl.add(a[k + 3])
-                            b.ext(a[k], a[k + 1])
-                            k += 2
-                        }
-                        if (a.size >= 2) b.ext(a[a.size - 2], a[a.size - 1])
-                        b.snaps.addAll(p.snaps)
+        for (p in prims) {
+            if (!p.layer.visible || p.layer.name in skip) continue
+            when (p) {
+                is LinePrim -> {
+                    val fl = b.segs.getOrPut(p.color) { FloatList(4096) }
+                    val a = p.pts
+                    var k = 0
+                    while (k + 3 < a.size) {
+                        fl.add(a[k]); fl.add(a[k + 1]); fl.add(a[k + 2]); fl.add(a[k + 3])
+                        b.ext(a[k], a[k + 1])
+                        k += 2
                     }
-                    is FillPrim -> {
-                        val path = Path().apply { fillType = Path.FillType.EVEN_ODD }
-                        for (poly in p.polys) {
-                            if (poly.size < 6) continue
-                            path.moveTo(poly[0], poly[1])
-                            var k = 2
-                            while (k + 1 < poly.size) { path.lineTo(poly[k], poly[k + 1]); b.ext(poly[k], poly[k + 1]); k += 2 }
-                            path.close()
-                        }
-                        b.fills.add(Pair(p.color, path))
+                    if (a.size >= 2) b.ext(a[a.size - 2], a[a.size - 1])
+                    b.snaps.addAll(p.snaps)
+                }
+                is SegPrim -> {
+                    val fl = b.segs.getOrPut(p.color) { FloatList(4096) }
+                    val a = p.segs
+                    var k = 0
+                    while (k + 3 < a.size) {
+                        fl.add(a[k]); fl.add(a[k + 1]); fl.add(a[k + 2]); fl.add(a[k + 3])
+                        b.ext(a[k], a[k + 1]); b.ext(a[k + 2], a[k + 3])
+                        k += 4
                     }
-                    is TextPrim -> {
-                        b.texts.add(p)
-                        b.snaps.add2(p.x, p.y)
-                        b.ext(p.x, p.y)
+                    b.snaps.addAll(p.snaps)
+                }
+                is FillPrim -> {
+                    val path = Path().apply { fillType = Path.FillType.EVEN_ODD }
+                    for (poly in p.polys) {
+                        if (poly.size < 6) continue
+                        path.moveTo(poly[0], poly[1])
+                        var k = 2
+                        while (k + 1 < poly.size) { path.lineTo(poly[k], poly[k + 1]); b.ext(poly[k], poly[k + 1]); k += 2 }
+                        path.close()
                     }
+                    b.fills.add(Pair(p.color, path))
+                }
+                is TextPrim -> {
+                    b.texts.add(p)
+                    b.snaps.add2(p.x, p.y)
+                    b.ext(p.x, p.y)
                 }
             }
         }
-        batch = b
+        return b
+    }
+
+    /** Re-collects everything visible (call after layer changes or edits). */
+    fun rebuild() {
+        val d = doc ?: run { batch = null; modelBatch = null; layoutBatch = null; invalidate(); return }
+        modelBatch = makeBatch(modelPrims(d, emptySet()), emptySet())
+        vpBatches.clear()
+        val l = layoutCur
+        if (l == null) {
+            layoutBatch = null
+            batch = modelBatch
+        } else {
+            val lb = makeBatch(d.layoutPrims(l).asSequence(), emptySet())
+            for (vp in l.viewports) {
+                lb.ext((vp.cx - vp.w / 2).toFloat(), (vp.cy - vp.h / 2).toFloat())
+                lb.ext((vp.cx + vp.w / 2).toFloat(), (vp.cy + vp.h / 2).toFloat())
+            }
+            l.limits?.let { lb.ext(it[0].toFloat(), it[1].toFloat()); lb.ext(it[2].toFloat(), it[3].toFloat()) }
+            layoutBatch = lb
+            batch = lb
+        }
         invalidate()
+    }
+
+    private fun vpBatch(d: CadDocument, vp: Viewport): Batch? {
+        if (vp.frozen.isEmpty()) return modelBatch
+        return vpBatches.getOrPut(vp.frozen) { makeBatch(modelPrims(d, vp.frozen), vp.frozen) }
     }
 
     fun fit() {
@@ -155,13 +211,54 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
 
     private fun col(c: Int, fg: Int, dark: Boolean): Int = when {
         c == Aci.FG -> fg
+        (c ushr 24) != 0xFF && (c ushr 24) != 0 -> c // translucent tint (dense hatch)
         !dark && (c or 0xFF000000.toInt()) == Color.WHITE -> Color.BLACK
         else -> c or 0xFF000000.toInt()
     }
 
+    private val sheetPaint = Paint().apply { style = Paint.Style.FILL }
+    private val sheetEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1f; color = Color.GRAY }
+
     private fun render(canvas: Canvas, s: Float, tx: Float, ty: Float, dark: Boolean, w: Int, h: Int) {
-        canvas.drawColor(if (dark) Color.rgb(18, 18, 18) else Color.WHITE)
-        val b = batch ?: return
+        val d = doc
+        val l = layoutCur
+        if (d == null || l == null) {
+            canvas.drawColor(if (dark) Color.rgb(18, 18, 18) else Color.WHITE)
+            modelBatch?.let { drawBatch(canvas, it, s, tx, ty, dark, w, h) }
+            return
+        }
+        // Layout: grey desk, the sheet, the model seen through each viewport, then the sheet's own objects.
+        canvas.drawColor(if (dark) Color.rgb(40, 40, 44) else Color.rgb(210, 210, 214))
+        l.limits?.let {
+            sheetPaint.color = if (dark) Color.rgb(18, 18, 18) else Color.WHITE
+            val x0 = it[0].toFloat() * s + tx; val x1 = it[2].toFloat() * s + tx
+            val y0 = -it[3].toFloat() * s + ty; val y1 = -it[1].toFloat() * s + ty
+            canvas.drawRect(x0, y0, x1, y1, sheetPaint)
+            canvas.drawRect(x0, y0, x1, y1, sheetEdge)
+        }
+        for (vp in l.viewports) {
+            val b = vpBatch(d, vp) ?: continue
+            val x0 = ((vp.cx - vp.w / 2) * s + tx).toFloat()
+            val x1 = ((vp.cx + vp.w / 2) * s + tx).toFloat()
+            val y0 = (-(vp.cy + vp.h / 2) * s + ty).toFloat()
+            val y1 = (-(vp.cy - vp.h / 2) * s + ty).toFloat()
+            if (l.limits == null) {
+                sheetPaint.color = if (dark) Color.rgb(18, 18, 18) else Color.WHITE
+                canvas.drawRect(x0, y0, x1, y1, sheetPaint)
+            }
+            canvas.save()
+            canvas.clipRect(x0, y0, x1, y1)
+            // paper = k * modelLocal + p   (modelLocal = model world - drawing origin)
+            val px = vp.cx - vp.k * (vp.mx - d.originX)
+            val py = vp.cy - vp.k * (vp.my - d.originY)
+            drawBatch(canvas, b, (vp.k * s).toFloat(), (px * s + tx).toFloat(), (ty - py * s).toFloat(), dark, w, h)
+            canvas.restore()
+        }
+        layoutBatch?.let { drawBatch(canvas, it, s, tx, ty, dark, w, h) }
+    }
+
+    /** Draws a batch where screen = (x*s + tx, -y*s + ty). */
+    private fun drawBatch(canvas: Canvas, b: Batch, s: Float, tx: Float, ty: Float, dark: Boolean, w: Int, h: Int) {
         val fg = if (dark) Color.WHITE else Color.BLACK
         viewM.setValues(floatArrayOf(s, 0f, tx, 0f, -s, ty, 0f, 0f, 1f))
         canvas.save()
@@ -213,6 +310,14 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
                     k += 2
                 }
             }
+            is SegPrim -> {
+                val a = p.segs
+                var k = 0
+                while (k + 3 < a.size) {
+                    c.drawLine(a[k] * scale + tx, -a[k + 1] * scale + ty, a[k + 2] * scale + tx, -a[k + 3] * scale + ty, paint)
+                    k += 4
+                }
+            }
             is FillPrim -> for (poly in p.polys) {
                 var k = 0
                 while (k + 1 < poly.size) {
@@ -245,6 +350,14 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
                 for (k in 0 until pts.size - 1) c.drawLine(sx(pts[k][0]), sy(pts[k][1]), sx(pts[k + 1][0]), sy(pts[k + 1][1]), measPaint)
             }
             for (p in pts) c.drawCircle(sx(p[0]), sy(p[1]), 5 * dp, dotPaint)
+        }
+        loupe?.let { lp ->
+            val p = snap(lp[0], lp[1])
+            val x = sx(p[0]); val y = sy(p[1])
+            val r = 28 * dp
+            c.drawLine(x - r, y, x + r, y, crossPaint)
+            c.drawLine(x, y - r, x, y + r, crossPaint)
+            if (lastSnapHit) c.drawRect(x - 6 * dp, y - 6 * dp, x + 6 * dp, y + 6 * dp, crossPaint)
         }
         stroke?.let { st ->
             var k = 0
@@ -299,15 +412,51 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
             if (panTool()) onTap(e.x, e.y)
             return true
         }
+        override fun onLongPress(e: MotionEvent) {
+            // Press and hold in measure/draw tools: a magnifier appears; slide to the exact point, lift to place it.
+            if (!panTool() && tool != Tool.PEN && doc != null) {
+                loupe = floatArrayOf(e.x, e.y)
+                magnifier?.show(e.x, e.y)
+                performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                invalidate()
+            }
+        }
         override fun onDoubleTap(e: MotionEvent): Boolean {
             if (panTool()) { zoomAt(e.x, e.y, 2f); invalidate() } else onTap(e.x, e.y)
             return true
         }
     })
 
+    /** Finger position while the magnifier is showing. */
+    private var loupe: FloatArray? = null
+
+    private val magnifier: Magnifier? by lazy {
+        when {
+            Build.VERSION.SDK_INT >= 29 -> Magnifier.Builder(this)
+                .setInitialZoom(3f)
+                .setSize((150 * dp).toInt(), (110 * dp).toInt())
+                .setCornerRadius(18 * dp)
+                .setDefaultSourceToMagnifierOffset(0, -(120 * dp).toInt())
+                .build()
+            Build.VERSION.SDK_INT >= 28 -> @Suppress("DEPRECATION") Magnifier(this)
+            else -> null
+        }
+    }
+
     override fun onTouchEvent(ev: MotionEvent): Boolean {
+        val lp = loupe
+        if (lp != null) {
+            gestures.onTouchEvent(ev)
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> { lp[0] = ev.x; lp[1] = ev.y; magnifier?.show(ev.x, ev.y) }
+                MotionEvent.ACTION_UP -> { loupe = null; magnifier?.dismiss(); onTap(ev.x, ev.y) }
+                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> { loupe = null; magnifier?.dismiss() }
+            }
+            invalidate()
+            return true
+        }
         scaleDet.onTouchEvent(ev)
-        if (tool == Tool.PEN && doc != null) {
+        if (tool == Tool.PEN && doc != null && layoutCur == null) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> { stroke = FloatList(256); addStroke(ev.x, ev.y) }
                 MotionEvent.ACTION_POINTER_DOWN -> stroke = null
@@ -339,16 +488,18 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
     private fun status(s: String) { onStatus?.invoke(s) }
 
     private fun hint() {
-        status(
+        val prefix = layoutCur?.let { "Layout \"${it.name}\" (measures in sheet units). " } ?: ""
+        val hold = " Press and hold for a magnifier."
+        status(prefix +
             when (tool) {
                 Tool.PAN -> "Drag to move, pinch to zoom, double-tap to zoom in"
                 Tool.SELECT -> "Tap objects to select them. Tap empty space to clear"
-                Tool.DIST -> "Tap two points. Points snap to corners, ends and centres"
-                Tool.AREA -> "Tap the corners of the area"
-                Tool.COORD -> "Tap a point to read its X and Y"
+                Tool.DIST -> "Tap two points. Points snap to corners, ends and centres.$hold"
+                Tool.AREA -> "Tap the corners of the area.$hold"
+                Tool.COORD -> "Tap a point to read its X and Y.$hold"
                 Tool.PEN -> "Draw with one finger. Use two fingers to zoom"
                 Tool.NOTE -> "Tap where the note should go"
-                Tool.LINE -> "Tap the start point"
+                Tool.LINE -> "Tap the start point.$hold"
                 Tool.CIRCLE -> "Tap the centre"
                 Tool.TEXT -> "Tap where the text should go"
                 Tool.MOVE, Tool.COPY ->
@@ -358,12 +509,16 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
     }
 
     private fun f3(v: Double): String = String.format(Locale.US, "%.3f", v).trimEnd('0').trimEnd('.')
-    private fun unit(): String = doc?.unitName?.let { if (it.isEmpty()) "" else " $it" } ?: ""
+    private fun unit(): String =
+        if (layoutCur != null) " (sheet)" else doc?.unitName?.let { if (it.isEmpty()) "" else " $it" } ?: ""
 
     private fun toLocal(x: Float, y: Float) = doubleArrayOf(((x - tx) / scale).toDouble(), ((ty - y) / scale).toDouble())
 
     /** Nearest snap point within reach of the finger, otherwise the tapped point. */
+    private var lastSnapHit = false
+
     private fun snap(x: Float, y: Float): DoubleArray {
+        lastSnapHit = false
         val b = batch ?: return toLocal(x, y)
         val tol = 24 * dp
         var best = tol * tol
@@ -377,6 +532,7 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
             if (d2 < best) { best = d2; bi = k }
             k += 2
         }
+        lastSnapHit = bi >= 0
         return if (bi >= 0) doubleArrayOf(a[bi].toDouble(), a[bi + 1].toDouble()) else toLocal(x, y)
     }
 
@@ -407,6 +563,17 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
                             val s = segDist(p[0], p[1], a[k].toDouble(), a[k + 1].toDouble(), a[k + 2].toDouble(), a[k + 3].toDouble())
                             if (s < m) m = s
                             k += 2
+                        }
+                        m
+                    }
+                    is SegPrim -> {
+                        var m = Double.MAX_VALUE
+                        val a = pr.segs
+                        var k = 0
+                        while (k + 3 < a.size) {
+                            val s = segDist(p[0], p[1], a[k].toDouble(), a[k + 1].toDouble(), a[k + 2].toDouble(), a[k + 3].toDouble())
+                            if (s < m) m = s
+                            k += 4
                         }
                         m
                     }
@@ -484,8 +651,13 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
 
     private fun onTap(x: Float, y: Float) {
         val d = doc ?: return
-        val ox = d.originX
-        val oy = d.originY
+        val inLayout = layoutCur != null
+        if (inLayout && tool !in setOf(Tool.PAN, Tool.DIST, Tool.AREA, Tool.COORD)) {
+            status("Editing and markup work in Model. Switch back with ⋮ → Layouts → Model")
+            return
+        }
+        val ox = if (inLayout) 0.0 else d.originX
+        val oy = if (inLayout) 0.0 else d.originY
         when (tool) {
             Tool.PAN, Tool.PEN -> {}
             Tool.SELECT -> {
@@ -590,6 +762,35 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
                 }
             }
         }
+        invalidate()
+    }
+
+    // ---------------------------------------------------------------- find
+
+    /** Text in model space containing [q] (case-insensitive), up to 200 matches. */
+    fun findText(q: String): List<Pair<Entity, TextPrim>> {
+        val d = doc ?: return emptyList()
+        val res = ArrayList<Pair<Entity, TextPrim>>()
+        for (e in d.entities) {
+            if (d.hidden(e)) continue
+            for (p in d.primsOf(e)) {
+                if (p is TextPrim && p.lines.any { it.contains(q, ignoreCase = true) }) {
+                    res.add(Pair(e, p))
+                    if (res.size >= 200) return res
+                }
+            }
+        }
+        return res
+    }
+
+    /** Zooms to a found text and highlights it. */
+    fun showFound(e: Entity, t: TextPrim) {
+        if (layoutCur != null) showLayout(null)
+        selection.clear(); selection.add(e)
+        scale = (22 * dp / t.h.coerceAtLeast(1e-6f)).coerceIn(1e-9f, 1e9f)
+        tx = width / 2f - t.x * scale
+        ty = height / 2f + t.y * scale
+        status("Found: " + t.lines.joinToString(" ").take(80))
         invalidate()
     }
 

@@ -6,6 +6,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      BUILD_NUMBER: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
 
@@ -34,14 +36,44 @@ jobs:
       - name: Build LibreDWG for Android
         run: bash scripts/build-libredwg.sh
 
+      - name: Add signing key (only when the secret is set)
+        env:
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSPHRASE }}
+        run: |
+          if [ -z "$KEY_PASS" ]; then
+            echo "No ANDROID_KEY_PASSPHRASE secret yet: building the test APK only."
+            exit 0
+          fi
+          # The key file is stored encrypted in ci/; the passphrase is a GitHub secret.
+          mkdir -p /tmp/key && printf '%s' "$KEY_PASS" > /tmp/key/p
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in ci/android-key.enc -pass file:/tmp/key/p | tar -x -C /tmp/key
+          cp /tmp/key/upload.jks app/upload.jks
+          KP="$(tr -d '\r\n' < /tmp/key/keystore_password.txt)"
+          echo "::add-mask::$KP"
+          echo "KEYSTORE_PASSWORD=$KP" >> "$GITHUB_ENV"
+          rm -rf /tmp/key
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
 
       - name: Build APK
-        run: gradle assembleDebug --stacktrace
+        run: |
+          gradle assembleDebug --stacktrace
+          if [ -f app/upload.jks ]; then
+            gradle assembleRelease bundleRelease --stacktrace
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
           name: OpenCadViewer-apk
           path: app/build/outputs/apk/debug/*.apk
+
+      - name: Upload signed release (Play Store)
+        if: hashFiles('app/upload.jks') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenCadViewer-release-${{ github.run_number }}
+          path: |
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/bundle/release/*.aab

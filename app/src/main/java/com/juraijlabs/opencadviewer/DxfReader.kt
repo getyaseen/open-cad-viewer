@@ -77,6 +77,13 @@ object DxfReader {
         var entities = ArrayList<Entity>()
         var entStart = -1
         var entEnd = -1
+        var ltscale = 1.0
+        val ltypes = HashMap<String, DoubleArray>()
+        val styleWidth = HashMap<String, Double>()
+        val brNames = HashMap<String, String>()
+        val layerHandles = HashMap<String, String>()
+        class LayoutRec(val name: String, val order: Int, val br: String, val limits: DoubleArray?)
+        val layoutRecs = ArrayList<LayoutRec>()
 
         val n = pairs.size
         var i = 0
@@ -99,6 +106,7 @@ object DxfReader {
                                     "\$INSUNITS" -> units = pairs[i + 1].value.trim().toIntOrNull() ?: 0
                                     "\$EXTMIN" -> extMin = readPt(pairs, i + 1)
                                     "\$EXTMAX" -> extMax = readPt(pairs, i + 1)
+                                    "\$LTSCALE" -> ltscale = pairs[i + 1].value.trim().toDoubleOrNull()?.takeIf { it > 0 } ?: 1.0
                                 }
                             }
                             i++
@@ -125,13 +133,28 @@ object DxfReader {
                                             val fl = sub.i(70)
                                             val tc = sub.s(420)?.trim()?.toIntOrNull()?.let { it or 0xFF000000.toInt() }
                                             val aci = abs(c).let { if (it == 0) 7 else it }
-                                            layers[nm] = Layer(nm, aci, tc, c >= 0 && (fl and 1) == 0)
+                                            val ly = Layer(nm, aci, tc, c >= 0 && (fl and 1) == 0)
+                                            ly.linetype = sub.s(6)?.trim()?.uppercase() ?: "CONTINUOUS"
+                                            layers[nm] = ly
+                                            sub.s(5)?.trim()?.let { layerHandles[it] = nm }
                                             if (nm == "0") layer0 = entry
                                         }
                                     } else if (tname == "BLOCK_RECORD" && etype == "BLOCK_RECORD") {
-                                        if (sub.s(2)?.trim()?.equals("*Model_Space", ignoreCase = true) == true) {
-                                            msOwner = sub.s(5)?.trim()
+                                        val bn = sub.s(2)?.trim()
+                                        val h = sub.s(5)?.trim()
+                                        if (bn != null && h != null) brNames[h] = bn
+                                        if (bn?.equals("*Model_Space", ignoreCase = true) == true) msOwner = h
+                                    } else if (tname == "LTYPE" && etype == "LTYPE") {
+                                        val nm = sub.s(2)?.trim()?.uppercase()
+                                        if (nm != null) {
+                                            val dl = ArrayList<Double>()
+                                            for (q in entry) if (q.code == 49) dl.add(q.value.trim().toDoubleOrNull() ?: 0.0)
+                                            if (dl.isNotEmpty() && dl.any { it != 0.0 }) ltypes[nm] = dl.toDoubleArray()
                                         }
+                                    } else if (tname == "STYLE" && etype == "STYLE") {
+                                        val nm = sub.s(2)?.trim()?.uppercase()
+                                        val wf = sub.d(41, 1.0)
+                                        if (nm != null && wf > 0) styleWidth[nm] = wf
                                     }
                                 }
                                 if (i < n && isEndTab(pairs[i])) {
@@ -164,6 +187,24 @@ object DxfReader {
                         i = r.second
                         entEnd = i
                     }
+                    "OBJECTS" -> {
+                        while (i < n && !isEnd(pairs[i])) {
+                            val q = pairs[i]
+                            if (q.code == 0 && q.value.trim() == "LAYOUT") {
+                                val st = i
+                                i++
+                                while (i < n && pairs[i].code != 0) i++
+                                val o = pairs.subList(st, i)
+                                val sub = Sub("LAYOUT", o)
+                                val k = o.indexOfFirst { it.code == 100 && it.value.trim() == "AcDbLayout" }
+                                val br = if (k >= 0) o.subList(k, o.size).firstOrNull { it.code == 330 }?.value?.trim() else null
+                                val ls = if (k >= 0) Sub("L", o.subList(k, o.size)) else sub
+                                val name = ls.s(1)?.trim()?.ifEmpty { null } ?: "Layout"
+                                val lim = if (k >= 0) doubleArrayOf(ls.d(10), ls.d(20), ls.d(11), ls.d(21)) else null
+                                if (br != null && !name.equals("Model", true)) layoutRecs.add(LayoutRec(name, ls.i(71), br, lim))
+                            } else i++
+                        }
+                    }
                     else -> while (i < n && !isEnd(pairs[i])) i++
                 }
             } else i++
@@ -195,6 +236,19 @@ object DxfReader {
             pairs, version, layers, blocks, entities, entStart, entEnd,
             handSeedIdx, handSeed, layerEnd, layer0, msOwner, units, ox, oy, cs
         )
+        doc.ltscale = ltscale
+        doc.ltypes.putAll(ltypes)
+        doc.styleWidth.putAll(styleWidth)
+        doc.layerHandles.putAll(layerHandles)
+        val paperEnts = entities.filter { it.paper }
+        for (r in layoutRecs.sortedBy { it.order }) {
+            val bn = brNames[r.br] ?: continue
+            val ents = if (bn.equals("*Paper_Space", true)) paperEnts else blocks[bn]?.entities ?: emptyList()
+            if (ents.isEmpty()) continue
+            val lim = r.limits?.takeIf { it[2] - it[0] > 0 && it[3] - it[1] > 0 && it.all { v -> abs(v) < 1e9 } }
+            doc.layouts.add(Layout(r.name, r.order, ents, lim))
+        }
+        if (doc.layouts.isEmpty() && paperEnts.isNotEmpty()) doc.layouts.add(Layout("Layout1", 1, paperEnts, null))
         val model = entities.count { !it.paper }
         val paper = entities.size - model
         val msBlock = blocks.entries.firstOrNull { it.key.equals("*Model_Space", true) }?.value

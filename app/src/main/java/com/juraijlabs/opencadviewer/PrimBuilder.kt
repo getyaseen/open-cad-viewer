@@ -8,7 +8,10 @@ import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.floor
+import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /** Converts DXF entities into flat drawing primitives (lines, fills, text) in local coordinates. */
 class PrimBuilder(private val doc: CadDocument) {
@@ -16,11 +19,14 @@ class PrimBuilder(private val doc: CadDocument) {
 
     private object Stop : RuntimeException()
 
-    fun build(e: Entity): List<Prim> {
+    /** Dash pattern of the entity being drawn (local units), or null for a solid line. */
+    private var curLt: DoubleArray? = null
+
+    fun build(e: Entity, base: Mat2, allowPaper: Boolean): List<Prim> {
         out = ArrayList()
-        if (doc.hidden(e)) return out
+        if (!allowPaper && doc.hidden(e)) return out
         try {
-            emit(e.subs, doc.base, null, null, 0)
+            emit(e.subs, base, null, null, null, 0)
         } catch (ignored: Throwable) {
             // A broken entity should never stop the rest of the drawing from showing.
         }
@@ -49,7 +55,69 @@ class PrimBuilder(private val doc: CadDocument) {
     private fun ocs(m: Mat2, s: Sub): Mat2 = if (s.d(230, 1.0) < 0) m * Mat2.s(-1.0, 1.0) else m
 
     private fun line(layer: Layer, color: Int, f: FloatList, snaps: FloatArray) {
-        if (f.n >= 4) out.add(LinePrim(layer, color, f.toArray(), snaps))
+        if (f.n < 4) return
+        val lt = curLt
+        if (lt != null) {
+            val segs = dash(f, lt)
+            if (segs != null) { out.add(SegPrim(layer, color, segs, snaps)); return }
+        }
+        out.add(LinePrim(layer, color, f.toArray(), snaps))
+    }
+
+    /** Line type of an entity, scaled to local units; null = draw solid. */
+    private fun ltOf(s: Sub, layer: Layer, inhLt: String?, m: Mat2): DoubleArray? {
+        val pat = doc.ltypes[ltName(s, layer, inhLt)] ?: return null
+        val k = doc.ltscale * s.d(48, 1.0) * sqrt(abs(m.det))
+        if (k <= 0 || !k.isFinite()) return null
+        return DoubleArray(pat.size) { pat[it] * k }
+    }
+
+    private fun ltName(s: Sub, layer: Layer, inhLt: String?): String {
+        val name = s.s(6)?.trim()?.uppercase() ?: "BYLAYER"
+        return when (name) { "BYLAYER" -> layer.linetype; "BYBLOCK" -> inhLt ?: "CONTINUOUS"; else -> name }
+    }
+
+    /** Cuts a polyline into dashes. Returns null when the pattern is too fine to show (drawn solid). */
+    private fun dash(f: FloatList, pat: DoubleArray): FloatArray? {
+        var period = 0.0
+        for (v in pat) period += abs(v)
+        if (period <= 0) return null
+        var total = 0.0
+        var k = 0
+        while (k + 3 < f.n) { total += hypot((f.a[k + 2] - f.a[k]).toDouble(), (f.a[k + 3] - f.a[k + 1]).toDouble()); k += 2 }
+        if (total / period > 20000) return null
+        val o = FloatList(64)
+        val dot = period * 0.01
+        var idx = 0
+        var rem = abs(pat[0])
+        k = 0
+        while (k + 3 < f.n) {
+            val x0 = f.a[k].toDouble(); val y0 = f.a[k + 1].toDouble()
+            val x1 = f.a[k + 2].toDouble(); val y1 = f.a[k + 3].toDouble()
+            val len = hypot(x1 - x0, y1 - y0)
+            k += 2
+            if (len <= 0) continue
+            val ux = (x1 - x0) / len; val uy = (y1 - y0) / len
+            var pos = 0.0
+            var guard = 0
+            while (pos < len && guard++ < 100000) {
+                val v = pat[idx]
+                if (v == 0.0) {
+                    o.add2((x0 + ux * pos).toFloat(), (y0 + uy * pos).toFloat())
+                    o.add2((x0 + ux * (pos + dot)).toFloat(), (y0 + uy * (pos + dot)).toFloat())
+                    idx = (idx + 1) % pat.size; rem = abs(pat[idx]); continue
+                }
+                val step = min(rem, len - pos)
+                if (v > 0) {
+                    o.add2((x0 + ux * pos).toFloat(), (y0 + uy * pos).toFloat())
+                    o.add2((x0 + ux * (pos + step)).toFloat(), (y0 + uy * (pos + step)).toFloat())
+                }
+                pos += step
+                rem -= step
+                if (rem <= 1e-12) { idx = (idx + 1) % pat.size; rem = abs(pat[idx]) }
+            }
+        }
+        return o.toArray()
     }
 
     private fun snapsOf(m: Mat2, vararg v: Double): FloatArray {
@@ -96,10 +164,12 @@ class PrimBuilder(private val doc: CadDocument) {
         line(layer, color, f, sn.toArray())
     }
 
-    private fun emit(subs: List<Sub>, m: Mat2, inhL: Layer?, inhC: Int?, depth: Int) {
+    private fun emit(subs: List<Sub>, m: Mat2, inhL: Layer?, inhC: Int?, inhLt: String?, depth: Int) {
         val s = subs[0]
         val layer = layerOf(s, inhL)
         val color = colorOf(s, layer, inhC)
+        curLt = ltOf(s, layer, inhLt, m)
+        val lt = ltName(s, layer, inhLt)
         when (s.type) {
             "LINE" -> {
                 val f = FloatList(4)
@@ -146,12 +216,12 @@ class PrimBuilder(private val doc: CadDocument) {
             }
             "TEXT", "ATTRIB" -> text(s, m, layer, color)
             "MTEXT" -> mtext(s, m, layer, color)
-            "INSERT" -> insert(subs, m, layer, color, inhL, inhC, depth)
+            "INSERT" -> insert(subs, m, layer, color, lt, inhL, inhC, inhLt, depth)
             "DIMENSION" -> {
                 if (depth > 12) return
                 val b = doc.blocks[s.s(2)?.trim() ?: ""] ?: return
                 val bm = m * Mat2.t(s.d(12), s.d(22))
-                for (be in b.entities) emit(be.subs, bm, layer, color, depth + 1)
+                for (be in b.entities) emit(be.subs, bm, layer, color, lt, depth + 1)
             }
             "ELLIPSE" -> ellipse(s, m, layer, color)
             "SPLINE" -> spline(s, m, layer, color)
@@ -182,7 +252,7 @@ class PrimBuilder(private val doc: CadDocument) {
         }
     }
 
-    private fun insert(subs: List<Sub>, m: Mat2, layer: Layer, color: Int, inhL: Layer?, inhC: Int?, depth: Int) {
+    private fun insert(subs: List<Sub>, m: Mat2, layer: Layer, color: Int, lt: String, inhL: Layer?, inhC: Int?, inhLt: String?, depth: Int) {
         val s = subs[0]
         val b = doc.blocks[s.s(2)?.trim() ?: ""]
         if (b != null && depth <= 12) {
@@ -199,11 +269,11 @@ class PrimBuilder(private val doc: CadDocument) {
                 val mi = pre * Mat2.t(c * cs, r * rs) * Mat2.s(sx, sy) * Mat2.t(-b.bx, -b.by)
                 for (be in b.entities) {
                     if (be.type == "ATTDEF") continue
-                    emit(be.subs, mi, layer, color, depth + 1)
+                    emit(be.subs, mi, layer, color, lt, depth + 1)
                 }
             }
         }
-        for (a in subs.drop(1)) if (a.type == "ATTRIB") emit(listOf(a), m, inhL, inhC, depth)
+        for (a in subs.drop(1)) if (a.type == "ATTRIB") emit(listOf(a), m, inhL, inhC, inhLt, depth)
     }
 
     private fun text(s: Sub, m: Mat2, layer: Layer, color: Int) {
@@ -213,7 +283,8 @@ class PrimBuilder(private val doc: CadDocument) {
         if (t.isBlank()) return
         val h = s.d(40, 1.0)
         val rot = rad(s.d(50))
-        var wf = s.d(41, 1.0)
+        val styleWf = doc.styleWidth[s.s(7)?.trim()?.uppercase() ?: "STANDARD"] ?: 1.0
+        var wf = s.d(41, styleWf)
         if (wf <= 0) wf = 1.0
         val hj = s.i(72)
         val vj = if (s.type == "ATTRIB") s.i(74) else s.i(73)
@@ -300,32 +371,7 @@ class PrimBuilder(private val doc: CadDocument) {
         val f = FloatList(256)
         val nc = cx.n
         if (nc >= 2 && deg >= 1 && knots.n == nc + deg + 1) {
-            val samples = (nc * 10).coerceIn(32, 2000)
-            val t0 = knots[deg]
-            val t1 = knots[nc]
-            val hx = DoubleArray(deg + 1); val hy = DoubleArray(deg + 1); val hw = DoubleArray(deg + 1)
-            for (k in 0..samples) {
-                val t = t0 + (t1 - t0) * k / samples
-                var span = deg
-                while (span < nc - 1 && t >= knots[span + 1]) span++
-                for (j in 0..deg) {
-                    val idx = span - deg + j
-                    val ww = if (w.n == nc) w[idx] else 1.0
-                    hx[j] = cx[idx] * ww; hy[j] = cy[idx] * ww; hw[j] = ww
-                }
-                for (r in 1..deg) {
-                    for (j in deg downTo r) {
-                        val i0 = span - deg + j
-                        val den = knots[i0 + deg - r + 1] - knots[i0]
-                        val a = if (den == 0.0) 0.0 else (t - knots[i0]) / den
-                        hx[j] = (1 - a) * hx[j - 1] + a * hx[j]
-                        hy[j] = (1 - a) * hy[j - 1] + a * hy[j]
-                        hw[j] = (1 - a) * hw[j - 1] + a * hw[j]
-                    }
-                }
-                val ww = if (hw[deg] == 0.0) 1.0 else hw[deg]
-                f.pt(m, hx[deg] / ww, hy[deg] / ww)
-            }
+            nurbs(deg, knots, cx, cy, w) { x, y -> f.pt(m, x, y) }
         } else if (fx.n >= 2) {
             for (i in 0 until fx.n) f.pt(m, fx[i], fy[i])
         } else {
@@ -336,9 +382,40 @@ class PrimBuilder(private val doc: CadDocument) {
         line(layer, color, f, sn.toArray())
     }
 
-    /** Solid-filled hatches only (pattern hatches are skipped in v1). */
+    /** Evaluates a NURBS curve (de Boor) and calls [put] for each sample point. */
+    private fun nurbs(deg: Int, knots: DList, cx: DList, cy: DList, w: DList, put: (Double, Double) -> Unit) {
+        val nc = cx.n
+        val samples = (nc * 10).coerceIn(32, 2000)
+        val t0 = knots[deg]
+        val t1 = knots[nc]
+        val hx = DoubleArray(deg + 1); val hy = DoubleArray(deg + 1); val hw = DoubleArray(deg + 1)
+        for (k in 0..samples) {
+            val t = t0 + (t1 - t0) * k / samples
+            var span = deg
+            while (span < nc - 1 && t >= knots[span + 1]) span++
+            for (j in 0..deg) {
+                val idx = span - deg + j
+                val ww = if (w.n == nc) w[idx] else 1.0
+                hx[j] = cx[idx] * ww; hy[j] = cy[idx] * ww; hw[j] = ww
+            }
+            for (r in 1..deg) {
+                for (j in deg downTo r) {
+                    val i0 = span - deg + j
+                    val den = knots[i0 + deg - r + 1] - knots[i0]
+                    val a = if (den == 0.0) 0.0 else (t - knots[i0]) / den
+                    hx[j] = (1 - a) * hx[j - 1] + a * hx[j]
+                    hy[j] = (1 - a) * hy[j - 1] + a * hy[j]
+                    hw[j] = (1 - a) * hw[j - 1] + a * hw[j]
+                }
+            }
+            val ww = if (hw[deg] == 0.0) 1.0 else hw[deg]
+            put(hx[deg] / ww, hy[deg] / ww)
+        }
+    }
+
+    /** Hatch: solid fills, and pattern lines (brick, concrete, ANSI...) clipped to the boundary. */
     private fun hatch(s: Sub, m: Mat2, layer: Layer, color: Int) {
-        if (s.i(70) != 1) return
+        val solid = s.i(70) == 1
         val o = ocs(m, s)
         val p = s.p
         var i = p.indexOfFirst { it.code == 91 }
@@ -353,11 +430,17 @@ class PrimBuilder(private val doc: CadDocument) {
         fun peek(code: Int, def: Double): Double =
             if (i < p.size && p[i].code == code) num(p[i++]) else def
 
-        val polys = ArrayList<FloatArray>()
+        // Boundary loops in object coordinates (x,y pairs).
+        val polys = ArrayList<DoubleArray>()
+        fun arcPts(d: DList, cx: Double, cy: Double, r: Double, a0: Double, a1: Double) {
+            val sweep = a1 - a0
+            val n = max(4, ceil(abs(sweep) / (2 * PI) * 72).toInt()).coerceAtMost(360)
+            for (k in 0..n) { val a = a0 + sweep * k / n; d.add(cx + r * cos(a)); d.add(cy + r * sin(a)) }
+        }
         try {
-            repeat(loops.coerceIn(0, 1000)) {
+            repeat(loops.coerceIn(0, 2000)) {
                 val flag = next(92).toInt()
-                val f = FloatList(64)
+                val d = DList(64)
                 if ((flag and 2) != 0) {
                     val hasB = next(72).toInt() != 0
                     next(73)
@@ -367,11 +450,18 @@ class PrimBuilder(private val doc: CadDocument) {
                         xs.add(next(10)); ys.add(next(20))
                         bs.add(if (hasB) peek(42, 0.0) else 0.0)
                     }
-                    if (xs.n >= 2) {
-                        f.pt(o, xs[0], ys[0])
-                        for (k in 0 until xs.n) {
-                            val j = (k + 1) % xs.n
-                            bulgeSeg(f, o, xs[k], ys[k], xs[j], ys[j], bs[k])
+                    for (k in 0 until xs.n) {
+                        val j = (k + 1) % xs.n
+                        d.add(xs[k]); d.add(ys[k])
+                        val b = bs[k]
+                        if (abs(b) > 1e-9) {
+                            val theta = 4 * atan(b)
+                            val dx = xs[j] - xs[k]; val dy = ys[j] - ys[k]
+                            val kk = (1 - b * b) / (4 * b)
+                            val cx = (xs[k] + xs[j]) / 2 - dy * kk
+                            val cy = (ys[k] + ys[j]) / 2 + dx * kk
+                            val a0 = atan2(ys[k] - cy, xs[k] - cx)
+                            arcPts(d, cx, cy, hypot(xs[k] - cx, ys[k] - cy), a0, a0 + theta)
                         }
                     }
                 } else {
@@ -380,32 +470,193 @@ class PrimBuilder(private val doc: CadDocument) {
                         when (next(72).toInt()) {
                             1 -> {
                                 val x1 = next(10); val y1 = next(20); val x2 = next(11); val y2 = next(21)
-                                if (f.n == 0) f.pt(o, x1, y1)
-                                f.pt(o, x2, y2)
+                                if (d.n == 0) { d.add(x1); d.add(y1) }
+                                d.add(x2); d.add(y2)
                             }
                             2 -> {
                                 val cx = next(10); val cy = next(20); val r = next(40)
-                                val sa = next(50); val ea = next(51)
-                                val ccw = peek(73, 1.0) != 0.0
-                                if (ccw) {
-                                    val a0 = rad(sa); var a1 = rad(ea)
-                                    while (a1 <= a0) a1 += 2 * PI
-                                    arc(f, o, cx, cy, r, a0, a1, true)
+                                val sa = rad(next(50)); val ea = rad(next(51))
+                                if (peek(73, 1.0) != 0.0) {
+                                    var a1 = ea
+                                    while (a1 <= sa) a1 += 2 * PI
+                                    arcPts(d, cx, cy, r, sa, a1)
                                 } else {
-                                    val a0 = -rad(sa); var a1 = -rad(ea)
-                                    while (a1 >= a0) a1 -= 2 * PI
-                                    arc(f, o, cx, cy, r, a0, a1, true)
+                                    var a1 = -ea
+                                    while (a1 >= -sa) a1 -= 2 * PI
+                                    arcPts(d, cx, cy, r, -sa, a1)
+                                }
+                            }
+                            3 -> {
+                                val cx = next(10); val cy = next(20); val mx = next(11); val my = next(21)
+                                val ratio = next(40)
+                                val sa = rad(next(50)); val ea = rad(next(51))
+                                val ccw = peek(73, 1.0) != 0.0
+                                val t0 = if (ccw) sa else -sa
+                                var t1 = if (ccw) ea else -ea
+                                if (ccw) { while (t1 <= t0) t1 += 2 * PI } else { while (t1 >= t0) t1 -= 2 * PI }
+                                val n = max(8, (abs(t1 - t0) / (2 * PI) * 72).toInt())
+                                for (k in 0..n) {
+                                    val t = t0 + (t1 - t0) * k / n
+                                    d.add(cx + cos(t) * mx - sin(t) * my * ratio)
+                                    d.add(cy + cos(t) * my + sin(t) * mx * ratio)
+                                }
+                            }
+                            4 -> {
+                                val deg = next(94).toInt()
+                                val rational = next(73) != 0.0
+                                next(74)
+                                val nk = next(95).toInt()
+                                val ncp = next(96).toInt()
+                                val kn = DList(); val cx = DList(); val cy = DList(); val w = DList()
+                                repeat(nk) { kn.add(next(40)) }
+                                repeat(ncp) {
+                                    cx.add(next(10)); cy.add(next(20))
+                                    if (rational) w.add(peek(42, 1.0))
+                                }
+                                val nfit = peek(97, 0.0).toInt()
+                                val fx = DList(); val fy = DList()
+                                repeat(nfit) { fx.add(next(11)); fy.add(next(21)) }
+                                if (ncp >= 2 && deg >= 1 && kn.n == ncp + deg + 1) {
+                                    nurbs(deg, kn, cx, cy, w) { x, y -> d.add(x); d.add(y) }
+                                } else if (fx.n >= 2) {
+                                    for (k in 0 until fx.n) { d.add(fx[k]); d.add(fy[k]) }
+                                } else {
+                                    for (k in 0 until cx.n) { d.add(cx[k]); d.add(cy[k]) }
                                 }
                             }
                             else -> throw Stop
                         }
                     }
                 }
-                if (f.n >= 6) polys.add(f.toArray())
+                if (d.n >= 6) polys.add(d.a.copyOf(d.n))
             }
         } catch (ignored: Stop) {
         }
-        if (polys.isNotEmpty()) out.add(FillPrim(layer, color, polys))
+        if (polys.isEmpty()) return
+
+        fun toLocal(poly: DoubleArray): FloatArray {
+            val f = FloatList(poly.size)
+            var k = 0
+            while (k + 1 < poly.size) { f.pt(o, poly[k], poly[k + 1]); k += 2 }
+            return f.toArray()
+        }
+        if (solid) {
+            out.add(FillPrim(layer, color, polys.map { toLocal(it) }))
+            return
+        }
+
+        // Pattern definition lines (already scaled and rotated in the DXF).
+        val lines = ArrayList<DoubleArray>() // angle, bx, by, ox, oy, dashes...
+        try {
+            val nl = next(78).toInt()
+            repeat(nl.coerceIn(0, 100)) {
+                val ang = rad(next(53))
+                val bx = next(43); val by = next(44)
+                val ox = next(45); val oy = next(46)
+                val nd = peek(79, 0.0).toInt()
+                val row = DoubleArray(5 + nd)
+                row[0] = ang; row[1] = bx; row[2] = by; row[3] = ox; row[4] = oy
+                for (k in 0 until nd) row[5 + k] = next(49)
+                lines.add(row)
+            }
+        } catch (ignored: Stop) {
+        }
+        val segs = if (lines.isEmpty()) null else patternSegs(polys, lines)
+        if (segs == null) {
+            // Too dense to draw line by line: show a light tint of the area instead.
+            val tint = if (color == Aci.FG) 0x40808080 else (color and 0x00FFFFFF) or 0x40000000
+            out.add(FillPrim(layer, tint, polys.map { toLocal(it) }))
+            return
+        }
+        val f = FloatList(segs.n)
+        var k = 0
+        while (k + 1 < segs.n) { f.pt(o, segs.a[k], segs.a[k + 1]); k += 2 }
+        out.add(SegPrim(layer, color, f.toArray(), FloatArray(0)))
+    }
+
+    /** Clips each pattern line family against the boundary (even-odd) and applies its dashes. */
+    private fun patternSegs(polys: List<DoubleArray>, lines: List<DoubleArray>): DList? {
+        var minX = Double.MAX_VALUE; var minY = Double.MAX_VALUE
+        var maxX = -Double.MAX_VALUE; var maxY = -Double.MAX_VALUE
+        for (poly in polys) {
+            var k = 0
+            while (k + 1 < poly.size) {
+                minX = min(minX, poly[k]); maxX = max(maxX, poly[k])
+                minY = min(minY, poly[k + 1]); maxY = max(maxY, poly[k + 1])
+                k += 2
+            }
+        }
+        val out = DList(1024)
+        val ts = DList(32)
+        for (ln in lines) {
+            val dx = cos(ln[0]); val dy = sin(ln[0])
+            val nx = -dy; val ny = dx
+            val bx = ln[1]; val by = ln[2]
+            val step = nx * ln[3] + ny * ln[4]   // spacing between parallel lines
+            val shift = dx * ln[3] + dy * ln[4]  // how far each next line's dashes shift
+            if (abs(step) < 1e-12) continue
+            var sMin = Double.MAX_VALUE; var sMax = -Double.MAX_VALUE
+            for (cx in doubleArrayOf(minX, maxX)) for (cy in doubleArrayOf(minY, maxY)) {
+                val sv = nx * (cx - bx) + ny * (cy - by)
+                sMin = min(sMin, sv); sMax = max(sMax, sv)
+            }
+            val k0 = floor(min(sMin / step, sMax / step)).toLong()
+            val k1 = ceil(max(sMin / step, sMax / step)).toLong()
+            if (k1 - k0 > 4000) return null
+            val dashes = ln.copyOfRange(5, ln.size)
+            var period = 0.0
+            for (v in dashes) period += abs(v)
+            for (kk in k0..k1) {
+                val ox = bx + kk * ln[3]; val oy = by + kk * ln[4]
+                ts.n = 0
+                for (poly in polys) {
+                    val np = poly.size / 2
+                    for (e in 0 until np) {
+                        val px = poly[2 * e]; val py = poly[2 * e + 1]
+                        val e2 = (e + 1) % np
+                        val qx = poly[2 * e2]; val qy = poly[2 * e2 + 1]
+                        val s1 = nx * (px - ox) + ny * (py - oy)
+                        val s2 = nx * (qx - ox) + ny * (qy - oy)
+                        if ((s1 > 0) != (s2 > 0)) {
+                            val u = s1 / (s1 - s2)
+                            ts.add(dx * (px + (qx - px) * u - ox) + dy * (py + (qy - py) * u - oy))
+                        }
+                    }
+                }
+                if (ts.n < 2) continue
+                val arr = ts.a.copyOf(ts.n)
+                arr.sort()
+                var j = 0
+                while (j + 1 < arr.size) {
+                    val a = arr[j]; val b = arr[j + 1]
+                    j += 2
+                    if (dashes.isEmpty() || period <= 0) {
+                        out.add(ox + dx * a); out.add(oy + dy * a); out.add(ox + dx * b); out.add(oy + dy * b)
+                    } else {
+                        // The dash pattern starts at this line's origin, shifted along by kk*shift.
+                        val phase0 = kk * shift
+                        var cyc = floor((a - phase0) / period)
+                        var guard = 0
+                        while (phase0 + cyc * period < b && guard++ < 20000) {
+                            var pos = phase0 + cyc * period
+                            for (v in dashes) {
+                                val len = abs(v)
+                                val e0 = pos
+                                val e1 = pos + (if (v == 0.0) period * 0.01 else len)
+                                if (v >= 0 && e1 > a && e0 < b) {
+                                    val s0 = max(e0, a); val s1 = min(e1, b)
+                                    out.add(ox + dx * s0); out.add(oy + dy * s0); out.add(ox + dx * s1); out.add(oy + dy * s1)
+                                }
+                                pos += len
+                            }
+                            cyc += 1.0
+                        }
+                    }
+                    if (out.n > 800_000) return null
+                }
+            }
+        }
+        return out
     }
 }
 
