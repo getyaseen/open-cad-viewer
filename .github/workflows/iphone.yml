@@ -60,7 +60,15 @@ jobs:
           KEY: ${{ secrets.ASC_KEY_P8 }}
           TEAM: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          for v in KEY_ID ISSUER KEY TEAM; do [ -n "${!v}" ] || { echo "Missing secret: $v (add it under Settings > Secrets and variables > Actions)"; exit 1; }; done
+          for v in KEY_ID ISSUER KEY TEAM; do
+            if [ -z "${!v}" ]; then
+              echo "Missing secret: $v (add it under Settings > Secrets and variables > Actions)."
+              echo "The app will still be built to check the code, but not uploaded to TestFlight."
+              echo "HAVE_KEY=0" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "HAVE_KEY=1" >> "$GITHUB_ENV"
           # Shape checks only - never prints the values
           echo "Key ID length: ${#KEY_ID} (should be 10)"
           echo "Team ID length: ${#TEAM} (should be 10)"
@@ -70,6 +78,7 @@ jobs:
           printf '%s' "$KEY" > ~/private_keys/AuthKey_$KEY_ID.p8
 
       - name: Register the app ID with Apple (first time only)
+        if: env.HAVE_KEY == '1'
         continue-on-error: true
         env:
           KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -119,6 +128,10 @@ jobs:
               exit 1
             }
           tail -5 $RUNNER_TEMP/archive.log
+          if [ "$HAVE_KEY" != "1" ]; then
+            echo "The app built successfully. Add the 4 Apple secrets to upload it to TestFlight."
+            exit 0
+          fi
           # The archive is signed for the App Store in the export step below.
           cat > $RUNNER_TEMP/export.plist <<PL
           <?xml version="1.0" encoding="UTF-8"?>
