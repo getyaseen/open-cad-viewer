@@ -39,14 +39,23 @@ jobs:
           }
           ls ios/shared/build/bin/iosArm64/releaseFramework/
 
-      - name: Cache LibreDWG for iPhone
-        uses: actions/cache@v4
+      - name: Restore LibreDWG for iPhone (cache)
+        id: lrd
+        uses: actions/cache/restore@v4
         with:
           path: ios/libredwg
           key: libredwg-ios-${{ hashFiles('scripts/build-libredwg-ios.sh', 'scripts/build-libredwg.sh') }}
 
       - name: Build LibreDWG for iPhone
         run: bash scripts/build-libredwg-ios.sh
+
+      # Saved straight away, so later runs skip this 5-minute step even if signing fails.
+      - name: Save LibreDWG for iPhone (cache)
+        if: steps.lrd.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ios/libredwg
+          key: libredwg-ios-${{ hashFiles('scripts/build-libredwg-ios.sh', 'scripts/build-libredwg.sh') }}
 
       - name: Create the Xcode project
         run: |
