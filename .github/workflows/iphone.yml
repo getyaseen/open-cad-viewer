@@ -1,0 +1,136 @@
+name: iPhone build (TestFlight)
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      BUNDLE_ID: com.juraijlabs.opencadviewer
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build the shared drawing engine for iPhone (Kotlin)
+        run: |
+          gradle -p ios/shared linkReleaseFrameworkIosArm64 --stacktrace > $RUNNER_TEMP/kotlin.log 2>&1 || {
+            echo "=================== THE ERRORS ==================="
+            grep -E "^e: |error:|What went wrong" -A3 $RUNNER_TEMP/kotlin.log | head -80
+            echo "=================================================="
+            exit 1
+          }
+          ls ios/shared/build/bin/iosArm64/releaseFramework/
+
+      - name: Cache LibreDWG for iPhone
+        uses: actions/cache@v4
+        with:
+          path: ios/libredwg
+          key: libredwg-ios-${{ hashFiles('scripts/build-libredwg-ios.sh', 'scripts/build-libredwg.sh') }}
+
+      - name: Build LibreDWG for iPhone
+        run: bash scripts/build-libredwg-ios.sh
+
+      - name: Create the Xcode project
+        run: |
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          cd ios && xcodegen generate
+
+      - name: Check the App Store Connect key is there
+        env:
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+          KEY: ${{ secrets.ASC_KEY_P8 }}
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for v in KEY_ID ISSUER KEY TEAM; do [ -n "${!v}" ] || { echo "Missing secret: $v (add it under Settings > Secrets and variables > Actions)"; exit 1; }; done
+          # Shape checks only - never prints the values
+          echo "Key ID length: ${#KEY_ID} (should be 10)"
+          echo "Team ID length: ${#TEAM} (should be 10)"
+          [[ "$ISSUER" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] && echo "Issuer ID looks right" || echo "Issuer ID is NOT in the right shape"
+          echo "$KEY" | grep -q "BEGIN PRIVATE KEY" && echo "Key has BEGIN line" || echo "Key is missing the BEGIN PRIVATE KEY line"
+          mkdir -p ~/private_keys
+          printf '%s' "$KEY" > ~/private_keys/AuthKey_$KEY_ID.p8
+
+      - name: Register the app ID with Apple (first time only)
+        continue-on-error: true
+        env:
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          pip3 install --quiet --break-system-packages pyjwt cryptography 2>/dev/null || pip3 install --quiet pyjwt cryptography
+          python3 - <<'PY'
+          import os, time, json, jwt, urllib.request, urllib.error
+          kid, iss = os.environ["KEY_ID"], os.environ["ISSUER"]
+          key = open(os.path.expanduser(f"~/private_keys/AuthKey_{kid}.p8")).read()
+          tok = jwt.encode({"iss": iss, "iat": int(time.time()), "exp": int(time.time()) + 900, "aud": "appstoreconnect-v1"},
+                           key, algorithm="ES256", headers={"kid": kid, "typ": "JWT"})
+          def call(method, path, body=None):
+              req = urllib.request.Request("https://api.appstoreconnect.apple.com" + path, method=method,
+                  data=json.dumps(body).encode() if body else None,
+                  headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req) as r: return r.status, json.load(r)
+              except urllib.error.HTTPError as e: return e.code, e.read().decode()[:500]
+          bid = os.environ["BUNDLE_ID"]
+          st, res = call("GET", "/v1/bundleIds?filter[identifier]=" + bid)
+          found = [b for b in res.get("data", []) if b["attributes"]["identifier"] == bid] if st == 200 else []
+          if found:
+              print("App ID already registered:", bid)
+          else:
+              print("Registering", bid, call("POST", "/v1/bundleIds", {"data": {"type": "bundleIds", "attributes": {
+                  "identifier": bid, "name": "Open Cad Viewer", "platform": "IOS"}}})[0])
+          st, res = call("GET", "/v1/apps?filter[bundleId]=" + bid)
+          print("App Store Connect app record:", "found" if st == 200 and res.get("data") else "NOT FOUND - create it in App Store Connect")
+          PY
+
+      - name: Archive and upload to TestFlight
+        env:
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          AUTH="-allowProvisioningUpdates -authenticationKeyPath $HOME/private_keys/AuthKey_$KEY_ID.p8 -authenticationKeyID $KEY_ID -authenticationKeyIssuerID $ISSUER"
+          xcodebuild -project ios/OpenCadViewer.xcodeproj -scheme OpenCadViewer -configuration Release \
+            -archivePath $RUNNER_TEMP/OpenCadViewer.xcarchive -destination 'generic/platform=iOS' \
+            DEVELOPMENT_TEAM=$TEAM CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            archive > $RUNNER_TEMP/archive.log 2>&1 || {
+              echo "=================== THE ERRORS ==================="
+              grep -E "error:|Error \(Xcode\)|Error: |Undefined symbol|ld: " $RUNNER_TEMP/archive.log | grep -v "^ *$" | sort -u | head -60
+              echo "=================================================="
+              exit 1
+            }
+          tail -5 $RUNNER_TEMP/archive.log
+          # The archive is signed for the App Store in the export step below.
+          cat > $RUNNER_TEMP/export.plist <<PL
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$TEAM</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict></plist>
+          PL
+          sed -i '' 's/^          //' $RUNNER_TEMP/export.plist
+          xcodebuild -exportArchive -archivePath $RUNNER_TEMP/OpenCadViewer.xcarchive \
+            -exportOptionsPlist $RUNNER_TEMP/export.plist -exportPath $RUNNER_TEMP/out $AUTH | tail -40

@@ -722,7 +722,7 @@ object TextUtil {
             val cur = StringBuilder()
             for (word in line.split(' ')) {
                 if (cur.isNotEmpty() && cur.length + 1 + word.length > maxChars) {
-                    out.add(cur.toString()); cur.setLength(0)
+                    out.add(cur.toString()); cur.clear()
                 }
                 if (cur.isNotEmpty()) cur.append(' ')
                 cur.append(word)

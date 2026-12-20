@@ -48,6 +48,13 @@ android {
         }
     }
 
+    // The drawing engine lives in /core and is shared with the iPhone app.
+    sourceSets {
+        getByName("main") {
+            java.srcDir("../core")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

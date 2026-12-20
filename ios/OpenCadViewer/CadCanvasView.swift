@@ -1,0 +1,427 @@
+import UIKit
+import OcvCore
+
+/// ARGB int (from the shared engine) -> UIColor.
+func argbColor(_ v: Int32) -> UIColor {
+    let u = UInt32(bitPattern: v)
+    return UIColor(red: CGFloat((u >> 16) & 0xFF) / 255, green: CGFloat((u >> 8) & 0xFF) / 255,
+                   blue: CGFloat(u & 0xFF) / 255, alpha: CGFloat((u >> 24) & 0xFF) / 255)
+}
+
+/// Swift copy of one batch, built once so drawing doesn't cross into Kotlin every frame.
+final class BatchCache {
+    struct Seg { let color: Int32; let path: CGPath }
+    struct Fill { let color: Int32; let path: CGPath }
+    struct Text {
+        let color: Int32; let x: CGFloat; let y: CGFloat; let h: CGFloat; let rot: CGFloat; let wf: CGFloat
+        let mirror: Bool; let lines: [String]; let hAlign: Int; let dy0: CGFloat; let step: CGFloat; let maxChars: Int
+    }
+    var segs: [Seg] = []
+    var fills: [Fill] = []
+    var texts: [Text] = []
+
+    init(_ b: Batch) {
+        for i in 0..<Int(b.segGroupCount()) {
+            let arr = b.segFloats(i: Int32(i))
+            let n = Int(arr.size)
+            let path = CGMutablePath()
+            var k = 0
+            while k + 3 < n {
+                path.move(to: CGPoint(x: CGFloat(arr.get(index: Int32(k))), y: CGFloat(arr.get(index: Int32(k + 1)))))
+                path.addLine(to: CGPoint(x: CGFloat(arr.get(index: Int32(k + 2))), y: CGFloat(arr.get(index: Int32(k + 3)))))
+                k += 4
+            }
+            segs.append(Seg(color: b.segColor(i: Int32(i)), path: path))
+        }
+        for i in 0..<Int(b.fillCount()) {
+            let f = b.fillAt(i: Int32(i))
+            let path = CGMutablePath()
+            for poly in f.polys {
+                let n = Int(poly.size)
+                if n < 6 { continue }
+                path.move(to: CGPoint(x: CGFloat(poly.get(index: 0)), y: CGFloat(poly.get(index: 1))))
+                var k = 2
+                while k + 1 < n {
+                    path.addLine(to: CGPoint(x: CGFloat(poly.get(index: Int32(k))), y: CGFloat(poly.get(index: Int32(k + 1)))))
+                    k += 2
+                }
+                path.closeSubpath()
+            }
+            fills.append(Fill(color: f.color, path: path))
+        }
+        for i in 0..<Int(b.textCount()) {
+            let t = b.textAt(i: Int32(i))
+            texts.append(Text(color: t.color, x: CGFloat(t.x), y: CGFloat(t.y), h: CGFloat(t.h), rot: CGFloat(t.rot),
+                              wf: CGFloat(t.wf), mirror: t.mirror, lines: t.lines, hAlign: Int(t.hAlign),
+                              dy0: CGFloat(t.dy0), step: CGFloat(t.step), maxChars: Int(t.maxChars)))
+        }
+    }
+}
+
+/// Implements the shared engine's Painter with Core Graphics.
+final class CGPainter: NSObject, Painter {
+    let ctx: CGContext
+    weak var canvas: CadCanvasView?
+    let pixel: CGFloat
+
+    init(ctx: CGContext, canvas: CadCanvasView?, pixel: CGFloat) {
+        self.ctx = ctx; self.canvas = canvas; self.pixel = pixel
+    }
+
+    func clear(color: Int32) {
+        ctx.setFillColor(argbColor(color).cgColor)
+        ctx.fill(ctx.boundingBoxOfClipPath)
+    }
+
+    func fillRect(x0: Float, y0: Float, x1: Float, y1: Float, color: Int32) {
+        ctx.setFillColor(argbColor(color).cgColor)
+        ctx.fill(CGRect(x: CGFloat(min(x0, x1)), y: CGFloat(min(y0, y1)), width: CGFloat(abs(x1 - x0)), height: CGFloat(abs(y1 - y0))))
+    }
+
+    func strokeRect(x0: Float, y0: Float, x1: Float, y1: Float, color: Int32, width: Float) {
+        ctx.setStrokeColor(argbColor(color).cgColor)
+        ctx.setLineWidth(CGFloat(width))
+        ctx.stroke(CGRect(x: CGFloat(min(x0, x1)), y: CGFloat(min(y0, y1)), width: CGFloat(abs(x1 - x0)), height: CGFloat(abs(y1 - y0))))
+    }
+
+    func pushClip(x0: Float, y0: Float, x1: Float, y1: Float) {
+        ctx.saveGState()
+        ctx.clip(to: CGRect(x: CGFloat(min(x0, x1)), y: CGFloat(min(y0, y1)), width: CGFloat(abs(x1 - x0)), height: CGFloat(abs(y1 - y0))))
+    }
+
+    func popClip() { ctx.restoreGState() }
+
+    func drawBatch(batch: Batch, s: Float, tx: Float, ty: Float, dark: Bool, w: Int32, h: Int32) {
+        let c = canvas?.cache(for: batch) ?? BatchCache(batch)
+        let sc = CGFloat(s)
+        ctx.saveGState()
+        ctx.concatenate(CGAffineTransform(a: sc, b: 0, c: 0, d: -sc, tx: CGFloat(tx), ty: CGFloat(ty)))
+        for f in c.fills {
+            ctx.setFillColor(argbColor(CadCoreKt.displayColor(c: f.color, dark: dark)).cgColor)
+            ctx.addPath(f.path)
+            ctx.fillPath(using: .evenOdd)
+        }
+        ctx.setLineWidth(pixel / max(sc, 1e-12))
+        ctx.setLineCap(.butt)
+        for g in c.segs {
+            ctx.setStrokeColor(argbColor(CadCoreKt.displayColor(c: g.color, dark: dark)).cgColor)
+            ctx.addPath(g.path)
+            ctx.strokePath()
+        }
+        ctx.restoreGState()
+
+        let W = CGFloat(w), H = CGFloat(h)
+        UIGraphicsPushContext(ctx)
+        for t in c.texts {
+            let hs = t.h * sc
+            if hs < 2 || hs > 4000 { continue }
+            let x = t.x * sc + CGFloat(tx)
+            let y = -t.y * sc + CGFloat(ty)
+            let reach = CGFloat(t.maxChars) * hs * abs(t.wf) + hs * (2 + CGFloat(t.lines.count) * t.step)
+            if x + reach < 0 || x - reach > W || y + reach < 0 || y - reach > H { continue }
+            let font = UIFont.systemFont(ofSize: hs)
+            let color = argbColor(CadCoreKt.displayColor(c: t.color, dark: dark))
+            ctx.saveGState()
+            ctx.translateBy(x: x, y: y)
+            if t.rot != 0 { ctx.rotate(by: -t.rot) }
+            ctx.scaleBy(x: t.wf, y: t.mirror ? -1 : 1)
+            for (k, line) in t.lines.enumerated() {
+                let up = (t.dy0 - CGFloat(k) * t.step) * hs
+                let s = NSAttributedString(string: line, attributes: [.font: font, .foregroundColor: color])
+                let width = s.size().width
+                let ax: CGFloat = t.hAlign == 1 ? -width / 2 : (t.hAlign == 2 ? -width : 0)
+                s.draw(at: CGPoint(x: ax, y: -up - font.ascender))
+            }
+            ctx.restoreGState()
+        }
+        UIGraphicsPopContext()
+    }
+
+    func line(x0: Float, y0: Float, x1: Float, y1: Float, color: Int32, width: Float) {
+        ctx.setStrokeColor(argbColor(color).cgColor)
+        ctx.setLineWidth(CGFloat(width))
+        ctx.move(to: CGPoint(x: CGFloat(x0), y: CGFloat(y0)))
+        ctx.addLine(to: CGPoint(x: CGFloat(x1), y: CGFloat(y1)))
+        ctx.strokePath()
+    }
+
+    func circle(x: Float, y: Float, r: Float, color: Int32, fill: Bool, width: Float) {
+        let rect = CGRect(x: CGFloat(x - r), y: CGFloat(y - r), width: CGFloat(2 * r), height: CGFloat(2 * r))
+        if fill {
+            ctx.setFillColor(argbColor(color).cgColor)
+            ctx.fillEllipse(in: rect)
+        } else {
+            ctx.setStrokeColor(argbColor(color).cgColor)
+            ctx.setLineWidth(CGFloat(width))
+            ctx.strokeEllipse(in: rect)
+        }
+    }
+
+    func polygon(xy: KotlinFloatArray, fill: Int32, stroke: Int32, width: Float) {
+        let n = Int(xy.size)
+        if n < 4 { return }
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: CGFloat(xy.get(index: 0)), y: CGFloat(xy.get(index: 1))))
+        var k = 2
+        while k + 1 < n {
+            path.addLine(to: CGPoint(x: CGFloat(xy.get(index: Int32(k))), y: CGFloat(xy.get(index: Int32(k + 1)))))
+            k += 2
+        }
+        path.closeSubpath()
+        if fill != 0 {
+            ctx.setFillColor(argbColor(fill).cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+        }
+        if stroke != 0 {
+            ctx.setStrokeColor(argbColor(stroke).cgColor)
+            ctx.setLineWidth(CGFloat(width))
+            ctx.addPath(path)
+            ctx.strokePath()
+        }
+    }
+}
+
+/// The drawing area: renders through the shared engine and turns touches into its actions.
+final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
+    let core: CadCore
+
+    private var caches: [(Batch, BatchCache)] = []
+    private var cacheVersion: Int32 = -1
+
+    // A rendered picture of the drawing, reused while panning/zooming so gestures stay smooth.
+    private struct SnapState: Equatable {
+        let scale: Float; let tx: Float; let ty: Float; let version: Int32; let dark: Bool; let w: CGFloat; let h: CGFloat
+    }
+    private var snapshot: UIImage?
+    private var snapState: SnapState?
+    private var interacting = false
+
+    private var loupePoint: CGPoint?
+    private let haptic = UIImpactFeedbackGenerator(style: .medium)
+
+    private lazy var singleTap = UITapGestureRecognizer(target: self, action: #selector(onSingleTap(_:)))
+    private lazy var doubleTap: UITapGestureRecognizer = {
+        let g = UITapGestureRecognizer(target: self, action: #selector(onDoubleTap(_:)))
+        g.numberOfTapsRequired = 2
+        return g
+    }()
+    private lazy var pinch = UIPinchGestureRecognizer(target: self, action: #selector(onPinch(_:)))
+    private lazy var pan: UIPanGestureRecognizer = {
+        let g = UIPanGestureRecognizer(target: self, action: #selector(onPan(_:)))
+        g.maximumNumberOfTouches = 1
+        return g
+    }()
+    private lazy var longPress: UILongPressGestureRecognizer = {
+        let g = UILongPressGestureRecognizer(target: self, action: #selector(onLongPress(_:)))
+        g.minimumPressDuration = 0.35
+        return g
+    }()
+
+    init(core: CadCore) {
+        self.core = core
+        super.init(frame: .zero)
+        backgroundColor = UIColor(red: 0.07, green: 0.07, blue: 0.07, alpha: 1)
+        isMultipleTouchEnabled = true
+        contentMode = .redraw
+        for g in [singleTap, doubleTap, pinch, pan, longPress] as [UIGestureRecognizer] {
+            g.delegate = self
+            addGestureRecognizer(g)
+        }
+        core.onRedraw = { [weak self] in self?.setNeedsDisplay() }
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        core.setSize(w: Int32(bounds.width), h: Int32(bounds.height))
+    }
+
+    func toolChanged() {
+        longPress.isEnabled = core.tool != 5 // no magnifier while drawing with the pen
+        setNeedsDisplay()
+    }
+
+    func cache(for b: Batch) -> BatchCache {
+        if cacheVersion != core.version { caches.removeAll(); cacheVersion = core.version }
+        if let hit = caches.first(where: { $0.0 === b }) { return hit.1 }
+        let c = BatchCache(b)
+        caches.append((b, c))
+        return c
+    }
+
+    // MARK: drawing
+
+    private var pixel: CGFloat { 1 / max(UIScreen.main.scale, 1) }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        let w = bounds.width, h = bounds.height
+        if interacting, let snap = snapshot, let st = snapState, st.version == core.version, st.dark == core.dark {
+            ctx.setFillColor(core.dark ? UIColor(white: 0.07, alpha: 1).cgColor : UIColor.white.cgColor)
+            ctx.fill(bounds)
+            let k = CGFloat(core.scale / st.scale)
+            let ox = CGFloat(core.tx) - CGFloat(st.tx) * k
+            let oy = CGFloat(core.ty) - CGFloat(st.ty) * k
+            snap.draw(in: CGRect(x: ox, y: oy, width: st.w * k, height: st.h * k))
+            return
+        }
+        let current = SnapState(scale: core.scale, tx: core.tx, ty: core.ty, version: core.version, dark: core.dark, w: w, h: h)
+        if snapshot == nil || snapState != current {
+            let format = UIGraphicsImageRendererFormat.default()
+            format.opaque = true
+            let img = UIGraphicsImageRenderer(size: CGSize(width: max(w, 1), height: max(h, 1)), format: format).image { r in
+                let p = CGPainter(ctx: r.cgContext, canvas: self, pixel: pixel)
+                core.renderView(p: p, s: core.scale, tx: core.tx, ty: core.ty, dark: core.dark, w: Int32(w), h: Int32(h))
+            }
+            snapshot = img
+            snapState = current
+        }
+        snapshot?.draw(in: bounds)
+        let p = CGPainter(ctx: ctx, canvas: self, pixel: pixel)
+        core.renderOverlays(p: p)
+        if core.loupeActive, let lp = loupePoint { drawLoupe(ctx, at: lp) }
+    }
+
+    /// Magnifier: a zoomed circle above the finger with a crosshair at the exact spot.
+    private func drawLoupe(_ ctx: CGContext, at f: CGPoint) {
+        let r: CGFloat = 62
+        var c = CGPoint(x: f.x, y: f.y - 120)
+        if c.y - r < 4 { c.y = f.y + 120 }
+        c.x = min(max(c.x, r + 4), bounds.width - r - 4)
+        let local = core.localOf(x: Float(f.x), y: Float(f.y))
+        let s3 = core.scale * 3
+        let tx3 = Float(c.x) - Float(local.get(index: 0)) * s3
+        let ty3 = Float(c.y) + Float(local.get(index: 1)) * s3
+        ctx.saveGState()
+        ctx.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+        ctx.clip()
+        let p = CGPainter(ctx: ctx, canvas: self, pixel: pixel)
+        core.renderView(p: p, s: s3, tx: tx3, ty: ty3, dark: core.dark, w: Int32(bounds.width), h: Int32(bounds.height))
+        ctx.setStrokeColor(UIColor(red: 0, green: 0.9, blue: 0.46, alpha: 1).cgColor)
+        ctx.setLineWidth(1.5)
+        ctx.move(to: CGPoint(x: c.x - 18, y: c.y)); ctx.addLine(to: CGPoint(x: c.x + 18, y: c.y))
+        ctx.move(to: CGPoint(x: c.x, y: c.y - 18)); ctx.addLine(to: CGPoint(x: c.x, y: c.y + 18))
+        ctx.strokePath()
+        ctx.restoreGState()
+        ctx.setStrokeColor(UIColor(white: 0.85, alpha: 1).cgColor)
+        ctx.setLineWidth(2)
+        ctx.strokeEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+    }
+
+    /// The drawing as it is now on screen (no overlays), at 2x size.
+    func exportImage() -> UIImage {
+        let w = bounds.width, h = bounds.height
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 2
+        return UIGraphicsImageRenderer(size: CGSize(width: max(w, 1), height: max(h, 1)), format: format).image { r in
+            let p = CGPainter(ctx: r.cgContext, canvas: self, pixel: 0.5)
+            core.renderView(p: p, s: core.scale, tx: core.tx, ty: core.ty, dark: core.dark, w: Int32(w), h: Int32(h))
+        }
+    }
+
+    /// One A4 page PDF of the current view on white paper.
+    func exportPDF(to url: URL) throws {
+        let w = max(bounds.width, 1), h = max(bounds.height, 1)
+        let landscape = w >= h
+        let page = landscape ? CGRect(x: 0, y: 0, width: 842, height: 595) : CGRect(x: 0, y: 0, width: 595, height: 842)
+        let k = min(page.width / w, page.height / h)
+        let ox = (page.width - w * k) / 2, oy = (page.height - h * k) / 2
+        try UIGraphicsPDFRenderer(bounds: page).writePDF(to: url) { r in
+            r.beginPage()
+            let p = CGPainter(ctx: r.cgContext, canvas: self, pixel: 0.3)
+            core.renderView(p: p, s: core.scale * Float(k), tx: core.tx * Float(k) + Float(ox), ty: core.ty * Float(k) + Float(oy),
+                            dark: false, w: Int32(page.width), h: Int32(page.height))
+        }
+    }
+
+    // MARK: gestures
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        (g === pinch && other === pan) || (g === pan && other === pinch)
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRequireFailureOf other: UIGestureRecognizer) -> Bool {
+        // Pan/Select wait to see if a tap is a double tap (zoom); measuring tools respond at once.
+        g === singleTap && other === doubleTap && core.isPanTool()
+    }
+
+    @objc private func onSingleTap(_ g: UITapGestureRecognizer) {
+        let p = g.location(in: self)
+        core.tap(x: Float(p.x), y: Float(p.y))
+    }
+
+    @objc private func onDoubleTap(_ g: UITapGestureRecognizer) {
+        let p = g.location(in: self)
+        core.doubleTap(x: Float(p.x), y: Float(p.y))
+    }
+
+    private var lastPinchCentre: CGPoint?
+
+    @objc private func onPinch(_ g: UIPinchGestureRecognizer) {
+        let c = g.location(in: self)
+        switch g.state {
+        case .began:
+            interacting = true
+            lastPinchCentre = c
+            core.penCancel()
+        case .changed:
+            core.zoomAt(fx: Float(c.x), fy: Float(c.y), f: Float(g.scale))
+            g.scale = 1
+            if let l = lastPinchCentre { core.panBy(dx: Float(c.x - l.x), dy: Float(c.y - l.y)) }
+            lastPinchCentre = c
+        default:
+            lastPinchCentre = nil
+            endInteraction()
+        }
+    }
+
+    @objc private func onPan(_ g: UIPanGestureRecognizer) {
+        let p = g.location(in: self)
+        if core.tool == 5 && core.layout == nil {
+            switch g.state {
+            case .began: core.penBegin(x: Float(p.x), y: Float(p.y))
+            case .changed: core.penMove(x: Float(p.x), y: Float(p.y))
+            case .ended: core.penEnd()
+            default: core.penCancel()
+            }
+            return
+        }
+        switch g.state {
+        case .began:
+            interacting = true
+        case .changed:
+            let t = g.translation(in: self)
+            core.panBy(dx: Float(t.x), dy: Float(t.y))
+            g.setTranslation(.zero, in: self)
+        default:
+            endInteraction()
+        }
+    }
+
+    private func endInteraction() {
+        interacting = false
+        setNeedsDisplay()
+    }
+
+    @objc private func onLongPress(_ g: UILongPressGestureRecognizer) {
+        let p = g.location(in: self)
+        switch g.state {
+        case .began:
+            if core.loupeStart(x: Float(p.x), y: Float(p.y)) {
+                loupePoint = p
+                haptic.impactOccurred()
+            }
+        case .changed:
+            loupePoint = p
+            core.loupeMove(x: Float(p.x), y: Float(p.y))
+        case .ended:
+            loupePoint = nil
+            core.loupeEnd(x: Float(p.x), y: Float(p.y))
+        default:
+            loupePoint = nil
+            core.loupeCancel()
+        }
+    }
+}

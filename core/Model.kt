@@ -1,7 +1,5 @@
 package com.juraijlabs.opencadviewer
 
-import android.graphics.Color
-import java.nio.charset.Charset
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -58,7 +56,7 @@ class Entity(val raw: List<DxfPair>) {
     val type: String get() = subs[0].type
     val paper: Boolean by lazy { subs[0].i(67) == 1 }
     val layerName: String by lazy { subs[0].s(8)?.trim() ?: "0" }
-    @Volatile var prims: List<Prim>? = null
+    var prims: List<Prim>? = null
 }
 
 class Block(val name: String, val bx: Double, val by: Double, val entities: List<Entity>)
@@ -78,8 +76,7 @@ class CadDocument(
     val msOwner: String?,
     val units: Int,
     val originX: Double,
-    val originY: Double,
-    val sourceCharset: Charset
+    val originY: Double
 ) {
     val versionNum: Int = version.removePrefix("AC").toIntOrNull() ?: 1015
     val isR12: Boolean get() = versionNum <= 1009
@@ -103,14 +100,12 @@ class CadDocument(
     var info = ""
     fun hidden(e: Entity) = e.paper && !showPaper
     val base: Mat2 = Mat2.t(-originX, -originY)
-    private val builder = PrimBuilder(this)
 
     fun layer(name: String): Layer = layers.getOrPut(name) { Layer(name, 7, null, true) }
 
-    fun primsOf(e: Entity): List<Prim> = e.prims ?: synchronized(builder) { builder.build(e, base, false) }.also { e.prims = it }
+    fun primsOf(e: Entity): List<Prim> = e.prims ?: PrimBuilder(this).build(e, base, false).also { e.prims = it }
 
     /** Builds a layout's sheet objects and finds its viewports (first use only). */
-    @Synchronized
     fun layoutPrims(l: Layout): List<Prim> {
         l.prims?.let { return it }
         val out = ArrayList<Prim>()
@@ -130,7 +125,7 @@ class CadDocument(
                 }
                 continue
             }
-            out.addAll(synchronized(builder) { builder.build(e, Mat2.I, true) })
+            out.addAll(PrimBuilder(this).build(e, Mat2.I, true))
         }
         l.viewports = vps
         l.prims = out
@@ -140,7 +135,7 @@ class CadDocument(
     fun newHandle(): String {
         val h = handSeed
         handSeed++
-        return java.lang.Long.toHexString(h).uppercase()
+        return h.toString(16).uppercase()
     }
 
     fun ensureLayer(name: String, aci: Int): Layer {
@@ -215,10 +210,21 @@ object Aci {
             val hue = ((i / 10) - 1) * 15f
             val k = i % 10
             val sat = if (k % 2 == 0) 1f else 0.5f
-            table[i] = Color.HSVToColor(floatArrayOf(hue, sat, vals[k])) and 0xFFFFFF
+            table[i] = hsv(hue, sat, vals[k])
         }
         val grays = intArrayOf(0x333333, 0x505050, 0x696969, 0x828282, 0xBEBEBE, 0xFFFFFF)
         for (i in 250..255) table[i] = grays[i - 250]
+    }
+
+    private fun hsv(h: Float, s: Float, v: Float): Int {
+        val c = v * s
+        val x = c * (1 - kotlin.math.abs((h / 60f) % 2f - 1))
+        val m = v - c
+        val (r, g, b) = when {
+            h < 60 -> Triple(c, x, 0f); h < 120 -> Triple(x, c, 0f); h < 180 -> Triple(0f, c, x)
+            h < 240 -> Triple(0f, x, c); h < 300 -> Triple(x, 0f, c); else -> Triple(c, 0f, x)
+        }
+        return (((r + m) * 255 + 0.5f).toInt() shl 16) or (((g + m) * 255 + 0.5f).toInt() shl 8) or ((b + m) * 255 + 0.5f).toInt()
     }
 
     fun rgb(i: Int): Int = if (i == 7 || i == 255) FG else (0xFF000000.toInt() or table[i.coerceIn(0, 255)])

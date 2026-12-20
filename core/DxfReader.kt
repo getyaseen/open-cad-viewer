@@ -1,23 +1,23 @@
 package com.juraijlabs.opencadviewer
 
-import java.io.File
-import java.io.IOException
-import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.Charset
-import java.nio.charset.CodingErrorAction
 import kotlin.math.abs
 
 object DxfReader {
 
-    fun read(file: File): CadDocument {
-        val bytes = file.readBytes()
-        if (bytes.size >= 18 && String(bytes, 0, 18, Charsets.ISO_8859_1) == "AutoCAD Binary DXF") {
-            throw IOException("Binary DXF files are not supported yet. Please save the drawing as ASCII DXF or DWG.")
+    /** Reads a DXF from its raw bytes (UTF-8 or Windows-1252). */
+    @Throws(DxfException::class)
+    fun read(bytes: ByteArray): CadDocument {
+        if (bytes.size >= 18 && bytes.copyOfRange(0, 18).decodeToString() == "AutoCAD Binary DXF") {
+            throw DxfException("Binary DXF files are not supported yet. Please save the drawing as ASCII DXF or DWG.")
         }
-        val (decoded, cs) = decode(bytes)
-        val text = if (decoded.startsWith("\uFEFF")) decoded.substring(1) else decoded
+        val (text, utf8) = decodeDxf(bytes)
+        return readText(text, utf8)
+    }
 
+    /** Reads DXF text that the caller has already decoded. */
+    @Throws(DxfException::class)
+    fun readText(decoded: String, utf8: Boolean): CadDocument {
+        val text = if (decoded.startsWith("\uFEFF")) decoded.substring(1) else decoded
         val pairs = ArrayList<DxfPair>(text.length / 10)
         var pos = 0
         var lineNo = 0
@@ -43,12 +43,12 @@ object DxfReader {
             if (code == null) {
                 // Usually a text value that contains a line break: join it back onto the previous value.
                 if (pairs.isEmpty()) {
-                    throw IOException("This file is not a DXF drawing (line 1 starts with \"${ct.take(40)}\").")
+                    throw DxfException("This file is not a DXF drawing (line 1 starts with \"${ct.take(40)}\").")
                 }
                 badLines++
                 if (firstBad.isEmpty()) firstBad = "line $lineNo: \"${ct.take(40)}\""
                 if (badLines > 5000) {
-                    throw IOException("This DXF file is damaged or in an unknown format (first problem at $firstBad).")
+                    throw DxfException("This DXF file is damaged or in an unknown format (first problem at $firstBad).")
                 }
                 val last = pairs.removeAt(pairs.size - 1)
                 pairs.add(DxfPair(last.code, last.value + "\n" + c))
@@ -59,9 +59,9 @@ object DxfReader {
             if (code == 0 && v.trim() == "EOF") break
         }
         if (pairs.none { it.code == 0 && it.value.trim() == "SECTION" }) {
-            throw IOException("No drawing data found in this file" + (if (firstBad.isNotEmpty()) " (first problem at $firstBad)." else "."))
+            throw DxfException("No drawing data found in this file" + (if (firstBad.isNotEmpty()) " (first problem at $firstBad)." else "."))
         }
-        if (pairs.isEmpty()) throw IOException("The file is empty.")
+        if (pairs.isEmpty()) throw DxfException("The file is empty.")
 
         var version = "AC1009"
         var handSeedIdx = -1
@@ -234,7 +234,7 @@ object DxfReader {
 
         val doc = CadDocument(
             pairs, version, layers, blocks, entities, entStart, entEnd,
-            handSeedIdx, handSeed, layerEnd, layer0, msOwner, units, ox, oy, cs
+            handSeedIdx, handSeed, layerEnd, layer0, msOwner, units, ox, oy
         )
         doc.ltscale = ltscale
         doc.ltypes.putAll(ltypes)
@@ -325,15 +325,4 @@ object DxfReader {
         return Pair(list, i)
     }
 
-    private fun decode(b: ByteArray): Pair<String, Charset> {
-        val dec = Charsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT)
-        return try {
-            Pair(dec.decode(ByteBuffer.wrap(b)).toString(), Charsets.UTF_8)
-        } catch (e: CharacterCodingException) {
-            val cp = Charset.forName("windows-1252")
-            Pair(String(b, cp), cp)
-        }
-    }
 }

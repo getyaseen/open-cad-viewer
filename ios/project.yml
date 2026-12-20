@@ -1,0 +1,40 @@
+# Xcode project for the iPhone app (generated on the Mac build machine with XcodeGen).
+name: OpenCadViewer
+options:
+  bundleIdPrefix: com.juraijlabs
+  deploymentTarget:
+    iOS: "15.0"
+settings:
+  base:
+    MARKETING_VERSION: "1.2.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  OpenCadViewer:
+    type: application
+    platform: iOS
+    sources:
+      - path: OpenCadViewer
+        excludes:
+          - "Info.plist"
+    dependencies:
+      - framework: shared/build/bin/iosArm64/releaseFramework/OcvCore.framework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.juraijlabs.opencadviewer
+        PRODUCT_NAME: OpenCadViewer
+        INFOPLIST_FILE: OpenCadViewer/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: OpenCadViewer/Bridging-Header.h
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        HEADER_SEARCH_PATHS: ["$(PROJECT_DIR)/libredwg/include"]
+        LIBRARY_SEARCH_PATHS: ["$(PROJECT_DIR)/libredwg/lib"]
+        FRAMEWORK_SEARCH_PATHS: ["$(inherited)", "$(PROJECT_DIR)/shared/build/bin/iosArm64/releaseFramework"]
+        OTHER_LDFLAGS: ["$(inherited)", "-lredwg", "-lc++"]
+        GCC_PREPROCESSOR_DEFINITIONS: ["$(inherited)", "HAVE_CONFIG_H=1"]
+        GCC_WARN_INHIBIT_ALL_WARNINGS: YES
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_BITCODE: NO
+        SUPPORTS_MACCATALYST: NO

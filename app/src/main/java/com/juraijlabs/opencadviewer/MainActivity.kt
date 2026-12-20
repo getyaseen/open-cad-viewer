@@ -229,7 +229,7 @@ class MainActivity : AppCompatActivity() {
     /** Runs on the background thread. */
     private fun parse(file: File, fromDwg: Boolean) {
         try {
-            val doc = DxfReader.read(file)
+            val doc = DxfReader.read(file.readBytes())
             for (e in doc.entities) if (!doc.hidden(e)) doc.primsOf(e)
             val count = doc.entities.count { !doc.hidden(it) }
             runOnUiThread {
@@ -271,7 +271,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 val os = try { contentResolver.openOutputStream(uri, "wt") } catch (ignored: Exception) { contentResolver.openOutputStream(uri, "w") }
                     ?: throw IllegalStateException("Can't write to that location")
-                os.use { DxfWriter.write(d, snapshot, it) }
+                os.use { o -> DxfWriter.write(d, snapshot) { chunk -> o.write(chunk) } }
                 runOnUiThread {
                     setBusy(false)
                     d.modified = false

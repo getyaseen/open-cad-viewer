@@ -1,13 +1,5 @@
 package com.juraijlabs.opencadviewer
 
-import java.io.BufferedWriter
-import java.io.IOException
-import java.io.OutputStream
-import java.io.OutputStreamWriter
-import java.math.BigDecimal
-import java.math.RoundingMode
-import java.nio.charset.Charset
-import java.nio.charset.CharsetEncoder
 
 /** Edits work on the raw DXF groups, so everything the app doesn't understand is kept untouched. */
 object EntityOps {
@@ -21,9 +13,8 @@ object EntityOps {
     }
 
     fun fmt(v: Double): String {
-        if (!v.isFinite()) return "0"
-        val s = BigDecimal(v).setScale(10, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString()
-        return if (s == "-0") "0" else s
+        val t = trimmed(v, 10)
+        return if (t == "-0") "0" else t
     }
 
     fun translate(e: Entity, dx: Double, dy: Double): Entity {
@@ -137,38 +128,47 @@ object EntityOps {
 }
 
 object DxfWriter {
-    fun write(doc: CadDocument, entities: List<Entity>, os: OutputStream) {
-        if (doc.entStart < 0 || doc.entEnd < 0) throw IOException("This drawing has no ENTITIES section, so it can't be saved.")
+    /** True when this drawing's DXF is written as UTF-8 (AutoCAD 2007 and newer); else Windows-1252. */
+    fun isUtf8(doc: CadDocument) = doc.versionNum >= 1021
+
+    /** Writes the DXF as text chunks (about 64 KB each); the caller encodes them (see [isUtf8]). */
+    @Throws(DxfException::class)
+    fun writeText(doc: CadDocument, entities: List<Entity>, sink: (String) -> Unit) {
+        if (doc.entStart < 0 || doc.entEnd < 0) throw DxfException("This drawing has no ENTITIES section, so it can't be saved.")
         val extra = extraLayers(doc, entities)
-        val utf8 = doc.versionNum >= 1021
-        val cs: Charset = if (utf8) Charsets.UTF_8 else Charset.forName("windows-1252")
-        val enc = cs.newEncoder()
-        val w = BufferedWriter(OutputStreamWriter(os, cs), 1 shl 16)
+        val utf8 = isUtf8(doc)
+        val sb = StringBuilder(70000)
         fun put(q: DxfPair) {
-            w.write(q.code.toString().padStart(3))
-            w.write("\r\n")
-            w.write(if (utf8) q.value else esc(q.value, enc))
-            w.write("\r\n")
+            sb.append(q.code.toString().padStart(3)).append("\r\n")
+            sb.append(if (utf8) q.value else esc(q.value)).append("\r\n")
+            if (sb.length > 65536) { sink(sb.toString()); sb.clear() }
         }
         val pairs = doc.pairs
         for (i in 0 until doc.entStart) {
             if (i == doc.layerEndTabIdx) extra.forEach { put(it) }
-            if (i == doc.handSeedIdx) put(DxfPair(5, java.lang.Long.toHexString(doc.handSeed).uppercase()))
+            if (i == doc.handSeedIdx) put(DxfPair(5, doc.handSeed.toString(16).uppercase()))
             else put(pairs[i])
         }
         for (e in entities) for (q in e.raw) put(q)
         for (i in doc.entEnd until pairs.size) put(pairs[i])
-        w.flush()
+        if (sb.isNotEmpty()) sink(sb.toString())
     }
 
-    private fun esc(v: String, enc: CharsetEncoder): String {
+    /** Writes the DXF as encoded bytes. */
+    @Throws(DxfException::class)
+    fun write(doc: CadDocument, entities: List<Entity>, sink: (ByteArray) -> Unit) {
+        val utf8 = isUtf8(doc)
+        writeText(doc, entities) { sink(if (utf8) it.encodeToByteArray() else Cp1252.encode(it)) }
+    }
+
+    /** Characters Windows-1252 can't hold are written as AutoCAD \U+XXXX codes. */
+    private fun esc(v: String): String {
         var ok = true
-        for (ch in v) if (!enc.canEncode(ch)) { ok = false; break }
+        for (ch in v) if (Cp1252.byteOf(ch) < 0) { ok = false; break }
         if (ok) return v
         val sb = StringBuilder()
         for (ch in v) {
-            if (enc.canEncode(ch)) sb.append(ch)
-            else sb.append("\\U+").append(String.format("%04X", ch.code))
+            if (Cp1252.byteOf(ch) >= 0) sb.append(ch) else sb.append("\\U+").append(hex4(ch.code))
         }
         return sb.toString()
     }
