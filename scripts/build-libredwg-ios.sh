@@ -21,16 +21,34 @@ if [ ! -d "$SRC/.git" ]; then
   git -C "$SRC" fetch -q --depth 1 origin "$COMMIT"
   git -C "$SRC" checkout -q FETCH_HEAD
 fi
+COMMON=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS_RELEASE="-O1"
+        -DBUILD_SHARED_LIBS=OFF -DLIBREDWG_LIBONLY=ON -DLIBREDWG_DISABLE_JSON=ON
+        -DLIBREDWG_DISABLE_PLUGINS=ON -DCMAKE_DISABLE_FIND_PACKAGE_Iconv=ON
+        -DDISABLE_WERROR=ON -DENABLE_LTO=OFF -DBUILD_TESTING=OFF)
+
+# 1) Feature checks for the Mac itself: they run reliably there, and iPhone uses the same
+#    Apple C library. (When cross-compiling, CMake's small test programs can fail and wrongly
+#    report standard functions or type sizes as missing.)
+M="$WORK/mac"
+rm -rf "$M"
+cmake -S "$SRC" -B "$M" "${COMMON[@]}" > "$WORK/mac-config.log" 2>&1 || { tail -40 "$WORK/mac-config.log"; exit 1; }
+
+# 2) The iPhone build, using the Mac's feature results.
 B="$WORK/build"
 rm -rf "$B"
 cmake -S "$SRC" -B "$B" \
   -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
-  -DCMAKE_OSX_SYSROOT=iphoneos \
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS_RELEASE="-O1" \
-  -DBUILD_SHARED_LIBS=OFF -DLIBREDWG_LIBONLY=ON -DLIBREDWG_DISABLE_JSON=ON \
-  -DLIBREDWG_DISABLE_PLUGINS=ON -DCMAKE_DISABLE_FIND_PACKAGE_Iconv=ON \
-  -DDISABLE_WERROR=ON -DENABLE_LTO=OFF -DBUILD_TESTING=OFF
-cmake --build "$B" --target redwg -j3
+  -DCMAKE_OSX_SYSROOT=iphoneos "${COMMON[@]}" > "$WORK/ios-config.log" 2>&1 || { tail -40 "$WORK/ios-config.log"; exit 1; }
+echo "Feature checks that differ between the Mac and the iPhone cross-check:"
+diff "$M/src/config.h" "$B/src/config.h" | grep '^[<>] *#' | head -40 || true
+cp "$M/src/config.h" "$B/src/config.h"
+
+if ! cmake --build "$B" --target redwg -j3 > "$WORK/build.log" 2>&1; then
+  echo "=================== THE ERRORS ==================="
+  grep -E " error:" -A3 "$WORK/build.log" | head -80
+  echo "=================================================="
+  exit 1
+fi
 mkdir -p "$OUT/lib" "$OUT/include"
 cp "$B/libredwg.a" "$OUT/lib/"
 cp "$SRC"/include/*.h "$OUT/include/"
