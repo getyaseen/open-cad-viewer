@@ -3,6 +3,7 @@
     xmlns:app="http://schemas.android.com/apk/res-auto">
     <item android:id="@+id/m_open" android:title="Open" app:showAsAction="always" />
     <item android:id="@+id/m_layers" android:title="Layers" app:showAsAction="ifRoom" />
+    <item android:id="@+id/m_recent" android:title="Recent drawings" />
     <item android:id="@+id/m_fit" android:title="Fit to screen" />
     <item android:id="@+id/m_save" android:title="Save as DXF" />
     <item android:id="@+id/m_png" android:title="Share as image" />

@@ -1,6 +1,11 @@
 package com.juraijlabs.opencadviewer
 
+import android.content.Context
 import android.content.Intent
+import android.graphics.ImageDecoder
+import android.graphics.drawable.AnimatedImageDrawable
+import android.os.Build
+import android.util.TypedValue
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -8,6 +13,7 @@ import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -22,6 +28,8 @@ import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.io.File
 import java.io.FileOutputStream
+import java.text.DateFormat
+import java.util.Date
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -57,6 +65,11 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.openBtn).setOnClickListener { pickFile() }
         buildTools(findViewById(R.id.tools))
         status.text = "Open a DWG or DXF drawing to start"
+        findViewById<View>(R.id.recentClear).setOnClickListener { saveRecent(emptyList()); showRecent() }
+        showRecent()
+
+        val openingFile = intent?.action == Intent.ACTION_VIEW
+        if (savedInstanceState == null && !openingFile) showWelcome()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -152,6 +165,7 @@ class MainActivity : AppCompatActivity() {
             R.id.m_png -> shareImage()
             R.id.m_pdf -> sharePdf()
             R.id.m_bg -> cad.darkBg = !cad.darkBg
+            R.id.m_recent -> showRecentDialog()
             R.id.m_about -> showAbout()
             else -> return super.onOptionsItemSelected(item)
         }
@@ -179,6 +193,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun load(uri: Uri) {
         fileName = queryName(uri) ?: "drawing"
+        rememberRecent(uri, fileName)
         setBusy(true)
         status.text = "Opening $fileName…"
         exec.execute {
@@ -323,14 +338,153 @@ class MainActivity : AppCompatActivity() {
 
     private fun showAbout() {
         MaterialAlertDialogBuilder(this)
-            .setTitle("Open Cad Viewer 1.0")
+            .setTitle("Open Cad Viewer 1.1")
             .setMessage(
                 "View, measure, mark up and edit DWG and DXF drawings.\n\n" +
-                    "Designed by MUHAMMED JURAIJ\nJuraij Labs\n\n" +
+                    "Made by Juraij Labs\n\n" +
                     "DWG reading by GNU LibreDWG.\n" +
                     "This app is free software under the GNU GPL version 3 or later."
             )
             .setPositiveButton("OK", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------ welcome screen
+
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private var welcomeGone = false
+
+    /** Shown each time the app opens, then moves on by itself (tap to skip). */
+    private fun showWelcome() {
+        val w = findViewById<View>(R.id.welcome)
+        val app = findViewById<View>(R.id.welcomeApp)
+        val brand = findViewById<View>(R.id.welcomeBrand)
+        val img = findViewById<ImageView>(R.id.brandAnim)
+        val name = findViewById<View>(R.id.brandName)
+        w.visibility = View.VISIBLE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                val d = ImageDecoder.decodeDrawable(ImageDecoder.createSource(resources, R.raw.juraij_labs_logo))
+                img.setImageDrawable(d)
+                (d as? AnimatedImageDrawable)?.let { it.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE; it.start() }
+            } catch (e: Exception) {
+                img.setImageResource(R.drawable.brand_logo); name.visibility = View.GONE
+            }
+        } else {
+            // Android 8: no animated WebP, so show the still logo (it has the name built in).
+            img.setImageResource(R.drawable.brand_logo); name.visibility = View.GONE
+        }
+        app.alpha = 0f; app.scaleX = 0.6f; app.scaleY = 0.6f
+        app.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(900)
+            .setInterpolator(android.view.animation.OvershootInterpolator(1.4f)).start()
+        brand.alpha = 0f; brand.translationY = 40f
+        brand.animate().alpha(1f).translationY(0f).setStartDelay(500).setDuration(800).start()
+        w.setOnClickListener { hideWelcome() }
+        main.postDelayed({ hideWelcome() }, 3000)
+    }
+
+    private fun hideWelcome() {
+        if (welcomeGone) return
+        welcomeGone = true
+        val w = findViewById<View>(R.id.welcome)
+        w.animate().alpha(0f).setDuration(380).withEndAction {
+            w.visibility = View.GONE
+            (findViewById<ImageView>(R.id.brandAnim).drawable as? AnimatedImageDrawable)?.stop()
+            findViewById<ImageView>(R.id.brandAnim).setImageDrawable(null)
+        }.start()
+    }
+
+    // ------------------------------------------------------------ recent drawings
+
+    private class Recent(val uri: String, val name: String, val time: Long)
+
+    private fun loadRecent(): List<Recent> {
+        val raw = getSharedPreferences("app", Context.MODE_PRIVATE).getString("recent", "") ?: ""
+        return raw.split('\n').mapNotNull { line ->
+            val f = line.split('\t')
+            if (f.size == 3) Recent(f[0], f[1], f[2].toLongOrNull() ?: 0L) else null
+        }
+    }
+
+    private fun saveRecent(list: List<Recent>) {
+        val raw = list.joinToString("\n") { "${it.uri}\t${it.name.replace('\t', ' ').replace('\n', ' ')}\t${it.time}" }
+        getSharedPreferences("app", Context.MODE_PRIVATE).edit().putString("recent", raw).apply()
+    }
+
+    /** Only files picked with Open (or shared with a lasting permission) can be reopened later. */
+    private fun rememberRecent(uri: Uri, name: String) {
+        val ok = try {
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            true
+        } catch (e: Exception) {
+            uri.scheme == "file"
+        }
+        if (!ok) return
+        val s = uri.toString()
+        val list = listOf(Recent(s, name, System.currentTimeMillis())) + loadRecent().filter { it.uri != s }
+        saveRecent(list.take(10))
+        showRecent()
+    }
+
+    private fun forgetRecent(uri: String) {
+        saveRecent(loadRecent().filter { it.uri != uri })
+        showRecent()
+    }
+
+    private fun openRecent(r: Recent) {
+        val uri = Uri.parse(r.uri)
+        val readable = try { contentResolver.openInputStream(uri)?.close(); true } catch (e: Exception) { false }
+        if (!readable) {
+            forgetRecent(r.uri)
+            status.text = "\"${r.name}\" is no longer available. It may have been moved or deleted."
+            return
+        }
+        load(uri)
+    }
+
+    private fun showRecent() {
+        val box = findViewById<View>(R.id.recentBox)
+        val listView = findViewById<LinearLayout>(R.id.recentList)
+        val list = loadRecent()
+        listView.removeAllViews()
+        box.visibility = if (list.isEmpty()) View.GONE else View.VISIBLE
+        val tv = TypedValue()
+        theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true)
+        val pad = (12 * resources.displayMetrics.density).toInt()
+        val fmt = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+        for (r in list) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(pad, pad, pad, pad)
+                setBackgroundResource(tv.resourceId)
+                isClickable = true
+                setOnClickListener { openRecent(r) }
+                setOnLongClickListener {
+                    MaterialAlertDialogBuilder(this@MainActivity)
+                        .setTitle(r.name)
+                        .setItems(arrayOf("Remove from recent")) { _, _ -> forgetRecent(r.uri) }
+                        .show()
+                    true
+                }
+            }
+            row.addView(TextView(this).apply {
+                text = r.name; setTextColor(0xFFFFFFFF.toInt()); textSize = 16f; maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+            })
+            row.addView(TextView(this).apply {
+                text = fmt.format(Date(r.time)); setTextColor(0xFF90A4AE.toInt()); textSize = 12f
+            })
+            listView.addView(row)
+        }
+    }
+
+    private fun showRecentDialog() {
+        val list = loadRecent()
+        if (list.isEmpty()) { status.text = "No recent drawings yet"; return }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Recent drawings")
+            .setItems(list.map { it.name }.toTypedArray()) { _, which -> openRecent(list[which]) }
+            .setNegativeButton("Close", null)
             .show()
     }
 }
