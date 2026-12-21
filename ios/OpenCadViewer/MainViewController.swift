@@ -875,7 +875,10 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         askText(title: "New layer name", button: "Next") { [weak self] name in
             let n = name.trimmingCharacters(in: .whitespaces)
             guard !n.isEmpty else { return }
-            self?.pickColor(title: "Colour of layer \"\(n)\"") { aci in self?.core.newLayer(name: n, aci: aci == 256 ? 7 : aci) }
+            self?.pickColor(title: "Colour of layer \"\(n)\"") { (aci: Int32) in
+                let colour: Int32 = aci == 256 ? 7 : aci
+                self?.core.newLayer(name: n, aci: colour)
+            }
         }
     }
 
