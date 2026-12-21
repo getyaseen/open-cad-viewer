@@ -24,7 +24,9 @@ class Viewport(
 )
 
 /** A layout (paper space sheet). Its objects are drawn in paper units, without the model origin shift. */
-class Layout(val name: String, val order: Int, val entities: List<Entity>, val limits: DoubleArray?) {
+class Layout(val name: String, val order: Int, var entities: List<Entity>, val limits: DoubleArray?) {
+    /** True for the layout whose objects live in the ENTITIES section (*Paper_Space): new objects can be added. */
+    var editable = false
     var prims: List<Prim>? = null
     var viewports: List<Viewport> = emptyList()
 }
@@ -86,6 +88,12 @@ class CadDocument(
     /** Layers created in the app (name -> colour) that must be added to the LAYER table on save. */
     val addedLayers = LinkedHashMap<String, Int>()
     var modified = false
+    /** Handle of the *Paper_Space block record (owner of objects drawn on the active layout). */
+    var psOwner: String? = null
+    /** While true, new objects are created on the active layout (paper space) instead of the model. */
+    var paperTarget = false
+    /** Layer new objects go on (Make Layer Current). */
+    var currentLayer = "0"
     /** Line type name (upper case) -> dash pattern (positive dash, negative gap, 0 dot). */
     val ltypes = HashMap<String, DoubleArray>()
     var ltscale = 1.0

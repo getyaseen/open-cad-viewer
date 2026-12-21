@@ -95,7 +95,7 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
     private var cacheVersion = -1
 
     private fun cacheFor(b: Batch): BatchCache {
-        if (cacheVersion != core.version) { caches.clear(); cacheVersion = core.version }
+        if (cacheVersion != core.cacheVersion) { caches.clear(); cacheVersion = core.cacheVersion }
         return caches.getOrPut(b) { BatchCache(b) }
     }
 
@@ -433,7 +433,7 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
             }
             return true
         }
-        if (core.tool == CadCore.PEN && core.doc != null && core.layout == null) {
+        if (core.tool == CadCore.PEN && core.doc != null && core.canDrawHere()) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> core.penBegin(ev.x, ev.y)
                 MotionEvent.ACTION_POINTER_DOWN -> core.penCancel()
@@ -460,11 +460,11 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
     /**
      * Writes a one-page PDF. [paper] is a size in points (A4 = 595 x 842); [landscape] null = match the screen;
      * [mono] prints every colour in black; [whole] fits the whole drawing instead of the current view.
-     * [compressed] (default): the page is one JPEG picture at up to 200 dpi, a small file whatever the drawing;
-     * otherwise vector lines, only those on the page.
+     * [quality] 0 (default): lossless picture at up to 300 dpi, text stays sharp (a few MB);
+     * 1: small JPEG picture at 200 dpi; 2: vector lines, only those on the page.
      */
     fun exportPdf(os: OutputStream, paper: Pair<Int, Int> = Pair(595, 842), landscape: Boolean? = null,
-                  mono: Boolean = false, whole: Boolean = false, compressed: Boolean = true) {
+                  mono: Boolean = false, whole: Boolean = false, quality: Int = 0) {
         val w = width.coerceAtLeast(1)
         val h = height.coerceAtLeast(1)
         val land = landscape ?: (w >= h)
@@ -474,9 +474,11 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
         val v = core.pdfView(pw - 2 * margin, ph - 2 * margin, w, h, whole)
         PrintMode.mono = mono
         try {
-            if (compressed) {
-                // up to 200 dpi, but never more than ~16 million pixels (memory)
-                val k = min(200f / 72f, kotlin.math.sqrt(16_000_000f / (pw.toFloat() * ph)))
+            if (quality == 0 || quality == 1) {
+                // lossless: up to 300 dpi (~25 million pixels at most); small: 200 dpi (~16 million)
+                val dpi = if (quality == 0) 300f else 200f
+                val maxPx = if (quality == 0) 20_000_000f else 16_000_000f
+                val k = min(dpi / 72f, kotlin.math.sqrt(maxPx / (pw.toFloat() * ph)))
                 val iw = (pw * k).toInt().coerceAtLeast(1); val ih = (ph * k).toInt().coerceAtLeast(1)
                 val bmp = Bitmap.createBitmap(iw, ih, Bitmap.Config.ARGB_8888)
                 val c = Canvas(bmp)
@@ -484,10 +486,31 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
                 c.translate(margin * k, margin * k)
                 c.clipRect(0f, 0f, (pw - 2 * margin) * k, (ph - 2 * margin) * k)
                 core.renderView(AndroidPainter(c), v[0] * k, v[1] * k, v[2] * k, false, ((pw - 2 * margin) * k).toInt(), ((ph - 2 * margin) * k).toInt())
-                val jpg = java.io.ByteArrayOutputStream()
-                bmp.compress(Bitmap.CompressFormat.JPEG, 82, jpg)
+                if (quality == 1) {
+                    val jpg = java.io.ByteArrayOutputStream()
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 82, jpg)
+                    bmp.recycle()
+                    os.write(PdfWriter.jpegPage(jpg.toByteArray(), iw, ih, pw.toFloat(), ph.toFloat()))
+                    return
+                }
+                // lossless: RGB rows through zlib, one row at a time (little extra memory)
+                val zip = java.io.ByteArrayOutputStream()
+                val def = java.util.zip.Deflater(6)
+                java.util.zip.DeflaterOutputStream(zip, def, 1 shl 16).use { z ->
+                    val row = IntArray(iw)
+                    val rgb = ByteArray(iw * 3)
+                    for (y in 0 until ih) {
+                        bmp.getPixels(row, 0, iw, 0, y, iw, 1)
+                        for (x in 0 until iw) {
+                            val c = row[x]
+                            rgb[3 * x] = (c shr 16).toByte(); rgb[3 * x + 1] = (c shr 8).toByte(); rgb[3 * x + 2] = c.toByte()
+                        }
+                        z.write(rgb)
+                    }
+                }
+                def.end()
                 bmp.recycle()
-                os.write(PdfWriter.jpegPage(jpg.toByteArray(), iw, ih, pw.toFloat(), ph.toFloat()))
+                os.write(PdfWriter.flatePage(zip.toByteArray(), iw, ih, pw.toFloat(), ph.toFloat()))
                 return
             }
             val pdf = PdfDocument()

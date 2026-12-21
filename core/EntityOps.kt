@@ -1,6 +1,8 @@
 package com.juraijlabs.opencadviewer
 
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -169,10 +171,11 @@ object EntityOps {
         val l = arrayListOf(DxfPair(0, type))
         if (doc.usesHandles) l.add(DxfPair(5, doc.newHandle()))
         if (!doc.isR12) {
-            doc.msOwner?.let { l.add(DxfPair(330, it)) }
+            (if (doc.paperTarget) doc.psOwner else doc.msOwner)?.let { l.add(DxfPair(330, it)) }
             l.add(DxfPair(100, "AcDbEntity"))
         }
-        l.add(DxfPair(8, layer))
+        if (doc.paperTarget) l.add(DxfPair(67, "1"))
+        l.add(DxfPair(8, if (layer == "0") doc.currentLayer else layer))
         if (color != null) l.add(DxfPair(62, color.toString()))
         return l
     }
@@ -194,6 +197,132 @@ object EntityOps {
         l.xyz(10, x, y)
         l.add(DxfPair(40, fmt(r)))
         return Entity(l)
+    }
+
+    /** Arc from [a0] to [a1] degrees, anticlockwise. */
+    fun arc(doc: CadDocument, x: Double, y: Double, r: Double, a0: Double, a1: Double, layer: String, color: Int?): Entity {
+        val l = head(doc, "ARC", layer, color)
+        if (!doc.isR12) l.add(DxfPair(100, "AcDbCircle"))
+        l.xyz(10, x, y)
+        l.add(DxfPair(40, fmt(r)))
+        if (!doc.isR12) l.add(DxfPair(100, "AcDbArc"))
+        l.add(DxfPair(50, fmt(a0))); l.add(DxfPair(51, fmt(a1)))
+        return Entity(l)
+    }
+
+    /** Ellipse: centre, major axis end relative to the centre, minor/major ratio (R12 files get a polyline). */
+    fun ellipse(doc: CadDocument, x: Double, y: Double, mx: Double, my: Double, ratio: Double, layer: String, color: Int?): Entity {
+        if (doc.isR12) {
+            val n = 72
+            val pts = DoubleArray(2 * (n + 1))
+            for (i in 0..n) {
+                val t = 2 * PI * i / n
+                pts[2 * i] = x + mx * cos(t) - my * ratio * sin(t)
+                pts[2 * i + 1] = y + my * cos(t) + mx * ratio * sin(t)
+            }
+            return polyline(doc, pts, layer, color)
+        }
+        val l = head(doc, "ELLIPSE", layer, color)
+        l.add(DxfPair(100, "AcDbEllipse"))
+        l.xyz(10, x, y); l.xyz(11, mx, my)
+        l.add(DxfPair(40, fmt(ratio))); l.add(DxfPair(41, "0")); l.add(DxfPair(42, fmt(2 * PI)))
+        return Entity(l)
+    }
+
+    /**
+     * Offset copy of a LINE, CIRCLE, ARC or straight-segment LWPOLYLINE by [dist] towards the point (px, py)
+     * (world coordinates). Returns null for other objects.
+     */
+    fun offset(doc: CadDocument, e: Entity, dist: Double, px: Double, py: Double): Entity? {
+        val s = e.subs[0]
+        if (s.d(230, 1.0) < 0 || abs(s.d(210)) > 1e-9 || abs(s.d(220)) > 1e-9) return null
+        val layer = e.layerName
+        val color = s.s(62)?.trim()?.toIntOrNull()
+        val keepLayer = { l: String -> l }
+        when (e.type) {
+            "LINE" -> {
+                val x1 = s.d(10); val y1 = s.d(20); val x2 = s.d(11); val y2 = s.d(21)
+                val len = hypot(x2 - x1, y2 - y1)
+                if (len == 0.0) return null
+                var nx = -(y2 - y1) / len; var ny = (x2 - x1) / len
+                if ((px - x1) * nx + (py - y1) * ny < 0) { nx = -nx; ny = -ny }
+                return withLayer(doc, keepLayer(layer)) { line(doc, x1 + nx * dist, y1 + ny * dist, x2 + nx * dist, y2 + ny * dist, it, color) }
+            }
+            "CIRCLE", "ARC" -> {
+                val cx = s.d(10); val cy = s.d(20); val r = s.d(40)
+                val outside = hypot(px - cx, py - cy) > r
+                val r2 = if (outside) r + dist else r - dist
+                if (r2 <= 0) return null
+                return withLayer(doc, layer) {
+                    if (e.type == "CIRCLE") circle(doc, cx, cy, r2, it, color) else arc(doc, cx, cy, r2, s.d(50), s.d(51), it, color)
+                }
+            }
+            "LWPOLYLINE" -> {
+                val xs = ArrayList<Double>(); val ys = ArrayList<Double>()
+                var bulge = false
+                var i = 0
+                val pp = s.p
+                while (i < pp.size) {
+                    when (pp[i].code) {
+                        10 -> xs.add(pp[i].value.trim().toDouble())
+                        20 -> ys.add(pp[i].value.trim().toDouble())
+                        42 -> if (abs(pp[i].value.trim().toDouble()) > 1e-12) bulge = true
+                    }
+                    i++
+                }
+                val n = minOf(xs.size, ys.size)
+                if (bulge || n < 2) return null
+                val closed = (s.i(70) and 1) == 1
+                // side: the nearest segment decides which way the whole outline moves
+                var best = Double.MAX_VALUE; var side = 1.0
+                val segs = if (closed) n else n - 1
+                for (k in 0 until segs) {
+                    val j = (k + 1) % n
+                    val dx = xs[j] - xs[k]; val dy = ys[j] - ys[k]
+                    val l2 = dx * dx + dy * dy
+                    if (l2 == 0.0) continue
+                    val t = (((px - xs[k]) * dx + (py - ys[k]) * dy) / l2).coerceIn(0.0, 1.0)
+                    val d = hypot(px - (xs[k] + t * dx), py - (ys[k] + t * dy))
+                    if (d < best) { best = d; side = if (dx * (py - ys[k]) - dy * (px - xs[k]) > 0) 1.0 else -1.0 }
+                }
+                // offset lines, then join neighbours at their crossing points
+                fun nrm(k: Int): DoubleArray {
+                    val j = (k + 1) % n
+                    val dx = xs[j] - xs[k]; val dy = ys[j] - ys[k]
+                    val len = hypot(dx, dy).let { if (it == 0.0) 1.0 else it }
+                    return doubleArrayOf(-dy / len * side * dist, dx / len * side * dist)
+                }
+                val out = DoubleArray(2 * n)
+                for (k in 0 until n) {
+                    val prev = if (k == 0) (if (closed) segs - 1 else -1) else k - 1
+                    val next = if (k == n - 1) (if (closed) n - 1 else -1) else k
+                    if (prev < 0 || next < 0 || prev == next) {
+                        val sg = if (next >= 0) next else prev
+                        val o = nrm(sg)
+                        out[2 * k] = xs[k] + o[0]; out[2 * k + 1] = ys[k] + o[1]
+                        continue
+                    }
+                    val o1 = nrm(prev); val o2 = nrm(next)
+                    val a1x = xs[prev] + o1[0]; val a1y = ys[prev] + o1[1]
+                    val d1x = xs[(prev + 1) % n] - xs[prev]; val d1y = ys[(prev + 1) % n] - ys[prev]
+                    val a2x = xs[next] + o2[0]; val a2y = ys[next] + o2[1]
+                    val d2x = xs[(next + 1) % n] - xs[next]; val d2y = ys[(next + 1) % n] - ys[next]
+                    val den = d1x * d2y - d1y * d2x
+                    if (abs(den) < 1e-12) { out[2 * k] = xs[k] + o2[0]; out[2 * k + 1] = ys[k] + o2[1]; continue }
+                    val t = ((a2x - a1x) * d2y - (a2y - a1y) * d2x) / den
+                    out[2 * k] = a1x + t * d1x; out[2 * k + 1] = a1y + t * d1y
+                }
+                return withLayer(doc, layer) { polyline(doc, out, it, color, closed) }
+            }
+        }
+        return null
+    }
+
+    /** Creates an object on [layer] in Model/layout as the document says, without the current-layer swap. */
+    private fun withLayer(doc: CadDocument, layer: String, make: (String) -> Entity): Entity {
+        val cur = doc.currentLayer
+        doc.currentLayer = "0"
+        try { return make(layer) } finally { doc.currentLayer = cur }
     }
 
     fun text(doc: CadDocument, x: Double, y: Double, h: Double, str: String, layer: String, color: Int?): Entity {

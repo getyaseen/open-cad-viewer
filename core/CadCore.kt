@@ -123,6 +123,12 @@ class CadCore(private val dp: Float) {
         const val MOVE = 10; const val COPY = 11
         const val ANGLE = 12; const val RADIUS = 13; const val LENGTH = 14; const val ROTATE = 15; const val SCALE = 16
         const val RECT = 17; const val CLOUD = 18; const val ARROW = 19; const val DIM = 20
+        const val POLYLINE = 21; const val ARC = 22; const val ELLIPSE = 23; const val CONT = 24
+        const val DIM_LINEAR = 25; const val DIM_RADIUS = 26; const val DIM_DIAMETER = 27; const val DIM_ANGULAR = 28
+        const val OFFSET = 29; const val LAYER_OFF = 30; const val LAYER_ISO = 31; const val LAYER_CUR = 32
+        /** Tools that add new objects: allowed on the active layout (MF) too, as in DWG FastView. */
+        val CREATE_TOOLS = setOf(PEN, NOTE, LINE, CIRCLE, TEXT, RECT, CLOUD, ARROW, DIM, POLYLINE, ARC, ELLIPSE,
+            DIM_LINEAR, DIM_RADIUS, DIM_DIAMETER, DIM_ANGULAR)
 
         /** Length units that can be converted, as millimetres per unit. */
         val UNIT_MM = linkedMapOf("mm" to 1.0, "cm" to 10.0, "m" to 1000.0, "in" to 25.4, "ft" to 304.8)
@@ -192,6 +198,10 @@ class CadCore(private val dp: Float) {
     /** Goes up each time the visible drawing is rebuilt (platforms clear their caches). */
     var version = 0
         private set
+    /** Changes only when batches are rebuilt (not when switching between Model and layouts): platforms key their caches on it. */
+    var cacheVersion = 0
+        private set
+    private val layoutBatches = HashMap<Layout, Batch>()
 
     private fun redraw() { onRedraw?.invoke() }
     private fun status(s: String) { onStatus?.invoke(s) }
@@ -214,14 +224,28 @@ class CadCore(private val dp: Float) {
         if (width > 0) fit() else needFit = true
     }
 
+    /** Closes the drawing (Quit): back to an empty view. */
+    fun closeDocument() {
+        doc = null
+        layoutCur = null
+        batch = null; modelBatch = null; layoutBatch = null
+        vpBatches.clear(); layoutBatches.clear()
+        selection.clear(); undoStack.clear(); redoStack.clear(); pts.clear(); stroke = null; loupe = null
+        marks.clear(); records.clear(); layerHistory.clear()
+        cursor = null; cursorPoint = null; offsetEnt = null
+        cacheVersion++; version++
+        redraw()
+    }
+
     fun setSize(w: Int, h: Int) {
         width = w; height = h
         if (needFit && w > 0) { needFit = false; fit() }
     }
 
     fun selectTool(t: Int) {
+        if (tool == POLYLINE && pts.size >= 2) commitPolyline(false)
         tool = t
-        pts.clear(); stroke = null; loupe = null
+        pts.clear(); stroke = null; loupe = null; offsetEnt = null
         hint()
         redraw()
     }
@@ -236,7 +260,8 @@ class CadCore(private val dp: Float) {
     fun showLayout(l: Layout?) {
         layoutCur = l
         selection.clear(); pts.clear(); stroke = null
-        rebuild()
+        // Switching reuses the drawings already prepared, so going between MF and Model is instant after the first time.
+        select()
         fit()
         hint()
     }
@@ -298,34 +323,52 @@ class CadCore(private val dp: Float) {
     }
 
     /** Re-collects everything visible (after layer changes or edits). */
+    /** Rebuilds everything after the drawing or layers changed. */
     fun rebuild() {
         val d = doc ?: run { batch = null; modelBatch = null; layoutBatch = null; redraw(); return }
+        // the active layout's objects follow the drawing (objects can be added on it)
+        for (l in d.layouts) if (l.editable) {
+            val now = d.entities.filter { it.paper }
+            if (now.size != l.entities.size || now.indices.any { now[it] !== l.entities[it] }) { l.entities = now; l.prims = null }
+        }
         modelBatch = makeBatch(modelPrims(d, emptySet()), emptySet())
         vpBatches.clear()
+        layoutBatches.clear()
+        cacheVersion++
+        select()
+    }
+
+    /** Shows Model or the current layout, building the layout's batch the first time only. */
+    private fun select() {
+        val d = doc ?: return
         val l = layoutCur
+        d.paperTarget = l?.editable == true
         if (l == null) {
             layoutBatch = null
             batch = modelBatch
         } else {
-            val lb = makeBatch(d.layoutPrims(l).asSequence(), emptySet())
-            for (vp in l.viewports) {
-                lb.ext((vp.cx - vp.w / 2).toFloat(), (vp.cy - vp.h / 2).toFloat())
-                lb.ext((vp.cx + vp.w / 2).toFloat(), (vp.cy + vp.h / 2).toFloat())
-            }
-            l.limits?.let { lb.ext(it[0].toFloat(), it[1].toFloat()); lb.ext(it[2].toFloat(), it[3].toFloat()) }
-            // Snap to model geometry seen through each viewport, not only to the sheet's own lines.
-            for (vp in l.viewports) {
-                val vb = vpBatch(d, vp) ?: continue
-                val px = vp.cx - vp.k * (vp.mx - d.originX)
-                val py = vp.cy - vp.k * (vp.my - d.originY)
-                val a = vb.snaps.a
-                var i = 0
-                while (i + 1 < vb.snaps.n) {
-                    val sx = vp.k * a[i] + px
-                    val sy = vp.k * a[i + 1] + py
-                    if (abs(sx - vp.cx) <= vp.w / 2 && abs(sy - vp.cy) <= vp.h / 2) { lb.vpSnaps.add(sx); lb.vpSnaps.add(sy) }
-                    i += 2
+            val lb = layoutBatches.getOrPut(l) {
+                val lb = makeBatch(d.layoutPrims(l).asSequence(), emptySet())
+                for (vp in l.viewports) {
+                    lb.ext((vp.cx - vp.w / 2).toFloat(), (vp.cy - vp.h / 2).toFloat())
+                    lb.ext((vp.cx + vp.w / 2).toFloat(), (vp.cy + vp.h / 2).toFloat())
                 }
+                l.limits?.let { lb.ext(it[0].toFloat(), it[1].toFloat()); lb.ext(it[2].toFloat(), it[3].toFloat()) }
+                // Snap to model geometry seen through each viewport, not only to the sheet's own lines.
+                for (vp in l.viewports) {
+                    val vb = vpBatch(d, vp) ?: continue
+                    val px = vp.cx - vp.k * (vp.mx - d.originX)
+                    val py = vp.cy - vp.k * (vp.my - d.originY)
+                    val a = vb.snaps.a
+                    var i = 0
+                    while (i + 1 < vb.snaps.n) {
+                        val sx = vp.k * a[i] + px
+                        val sy = vp.k * a[i + 1] + py
+                        if (abs(sx - vp.cx) <= vp.w / 2 && abs(sy - vp.cy) <= vp.h / 2) { lb.vpSnaps.add(sx); lb.vpSnaps.add(sy) }
+                        i += 2
+                    }
+                }
+                lb
             }
             layoutBatch = lb
             batch = lb
@@ -475,6 +518,32 @@ class CadCore(private val dp: Float) {
         val sel = 0xFF00B0FF.toInt()
         val meas = measCol
         for (e in selection) for (pr in d.primsOf(e)) primScreen(p, pr, sel, 3 * dp)
+        // live preview while rotating, moving or copying with the drag cursor
+        val cp = cursorPoint
+        if (cp != null && pts.size == 1 && selection.isNotEmpty() && tool in setOf(ROTATE, MOVE, COPY)) {
+            val b0 = pts[0]
+            val ang = if (tool == ROTATE) atan2(cp[1] - b0[1], cp[0] - b0[0]) else 0.0
+            val cs = cos(ang).toFloat(); val sn = sin(ang).toFloat()
+            val bx = b0[0].toFloat(); val by = b0[1].toFloat()
+            val dx = if (tool == ROTATE) 0f else (cp[0] - b0[0]).toFloat()
+            val dy = if (tool == ROTATE) 0f else (cp[1] - b0[1]).toFloat()
+            val col = 0xC04DE8F0.toInt()
+            fun seg(x0: Float, y0: Float, x1: Float, y1: Float) {
+                val ax = bx + (x0 - bx) * cs - (y0 - by) * sn + dx; val ay = by + (x0 - bx) * sn + (y0 - by) * cs + dy
+                val ex = bx + (x1 - bx) * cs - (y1 - by) * sn + dx; val ey = by + (x1 - bx) * sn + (y1 - by) * cs + dy
+                p.line(ax * scale + tx, ty - ay * scale, ex * scale + tx, ty - ey * scale, col, 1.5f * dp)
+            }
+            var count = 0
+            loop@ for (e in selection) for (pr in d.primsOf(e)) {
+                val arr = when (pr) { is LinePrim -> pr.pts; is SegPrim -> pr.segs; else -> null } ?: continue
+                val step = if (pr is LinePrim) 2 else 4
+                var k = 0
+                while (k + 3 < arr.size) { seg(arr[k], arr[k + 1], arr[k + 2], arr[k + 3]); k += step; if (++count > 20000) break@loop }
+            }
+            p.line(sx(b0[0]), sy(b0[1]), sx(cp[0]), sy(cp[1]), col, 1f * dp)
+            if (tool == ROTATE) p.label((sx(b0[0]) + sx(cp[0])) / 2, (sy(b0[1]) + sy(cp[1])) / 2 - 22 * dp,
+                fixed(ang * 180 / PI, 1) + "°", 0xFFFFFFFF.toInt(), labelBg, 18 * dp)
+        }
         for (m in marks) if (m.layout === layoutCur) drawMark(p, d, m)
         if (pts.isNotEmpty()) {
             if (tool == RECT || tool == CLOUD) {
@@ -677,7 +746,8 @@ class CadCore(private val dp: Float) {
     /** Finger position while placing a point by dragging; the cursor sits above-left of the finger so it stays visible. */
     private var cursor: FloatArray? = null
     private var cursorPoint: DoubleArray? = null
-    private val POINT_TOOLS = setOf(DIST, AREA, ANGLE, COORD, LINE, CIRCLE, RECT, CLOUD, ARROW, DIM, MOVE, COPY, ROTATE, SCALE)
+    private val POINT_TOOLS = setOf(DIST, AREA, ANGLE, COORD, LINE, CIRCLE, RECT, CLOUD, ARROW, DIM, MOVE, COPY, ROTATE, SCALE,
+        POLYLINE, ARC, ELLIPSE, CONT, DIM_LINEAR, DIM_ANGULAR)
 
     /** True when one-finger drags place points with a cursor (two fingers then move and zoom). */
     fun usesCursor(): Boolean = doc != null && tool in POINT_TOOLS
@@ -789,7 +859,7 @@ class CadCore(private val dp: Float) {
     // ------------------------------------------------------------------ pen & magnifier
 
     fun penBegin(x: Float, y: Float) {
-        if (doc == null || layoutCur != null || tool != PEN) return
+        if (doc == null || !canDrawHere() || tool != PEN) return
         stroke = FloatList(256)
         penMove(x, y)
     }
@@ -811,7 +881,9 @@ class CadCore(private val dp: Float) {
         val d = doc ?: return
         if (st.n >= 4) {
             d.ensureLayer("MARKUP", 1)
-            val arr = DoubleArray(st.n) { i -> st.a[i].toDouble() + if (i % 2 == 0) d.originX else d.originY }
+            val ox = if (layoutCur != null) 0.0 else d.originX
+            val oy = if (layoutCur != null) 0.0 else d.originY
+            val arr = DoubleArray(st.n) { i -> st.a[i].toDouble() + if (i % 2 == 0) ox else oy }
             add(EntityOps.polyline(d, arr, "MARKUP", markupColor))
         }
         redraw()
@@ -864,6 +936,18 @@ class CadCore(private val dp: Float) {
             RECT -> "Tap the first corner of the rectangle.$hold"
             CLOUD -> "Tap the first corner of the revision cloud.$hold"
             ARROW -> "Tap where the arrow should point.$hold"
+            POLYLINE -> "Tap the points of the polyline. Tap the first point to close it, the last point again to finish.$hold"
+            ARC -> "Arc through three points: tap the start.$hold"
+            ELLIPSE -> "Tap the centre of the ellipse.$hold"
+            CONT -> "Continuous distance: tap the first point, then each next point.$hold"
+            DIM_LINEAR -> "Linear (horizontal or vertical) dimension: tap the first point.$hold"
+            DIM_RADIUS -> "Tap a circle or arc where the radius dimension should point"
+            DIM_DIAMETER -> "Tap a circle or arc where the diameter dimension should point"
+            DIM_ANGULAR -> "Angle dimension: tap a point on the first side, then the corner, then the second side.$hold"
+            OFFSET -> "Tap a line, circle, arc or polyline to offset"
+            LAYER_OFF -> "Tap an object to turn its layer off"
+            LAYER_ISO -> "Tap an object to keep only its layer on"
+            LAYER_CUR -> "Tap an object to make its layer current (new objects go on it)"
             DIM -> "Tap the first point to dimension.$hold"
             else -> if (selection.isEmpty()) "Select objects first with the Select tool" else "Tap the base point"
         })
@@ -1040,6 +1124,26 @@ class CadCore(private val dp: Float) {
                 if (r < reach) r * 0.5 * tol / reach else Double.MAX_VALUE
             }
         }
+    }
+
+    /** Nearest circle or arc (even inside blocks) to a model-local point: [entity, arc data]. */
+    private fun hitArc(px: Double, py: Double, tol: Double): Pair<Entity, DoubleArray>? {
+        val d = doc ?: return null
+        var best = tol
+        var found: Pair<Entity, DoubleArray>? = null
+        val seg = IntArray(1)
+        for (e in d.entities) {
+            if (d.hidden(e) || !d.layer(e.layerName).visible) continue
+            for (pr in d.primsOf(e)) {
+                if (pr !is LinePrim || !pr.layer.visible) continue
+                val dist = primDist(pr, px, py, tol, seg)
+                if (dist < best) {
+                    val a = arcAt(pr, seg[0]) ?: continue
+                    best = dist; found = Pair(e, a)
+                }
+            }
+        }
+        return found
     }
 
     /** Nearest model object to a model-local point, with the prim that was hit. */
@@ -1221,7 +1325,65 @@ class CadCore(private val dp: Float) {
         if (isPanTool()) zoomAt(x, y, 2f) else tap(x, y)
     }
 
-    private val MEASURE_TOOLS = setOf(PAN, DIST, AREA, COORD, ANGLE, RADIUS, LENGTH)
+    private val MEASURE_TOOLS = setOf(PAN, DIST, AREA, COORD, ANGLE, RADIUS, LENGTH, CONT)
+
+    /** New objects can be drawn in Model, and on the layout whose objects are saved with the drawing. */
+    fun canDrawHere(): Boolean = layoutCur?.editable ?: true
+
+    /** Colour for new objects (AutoCAD colour number; null = ByLayer). */
+    var drawColor: Int? = null
+
+    /**
+     * The Colour button: sets the colour of new drawings and markup and, when objects are selected,
+     * recolours them too (DWG FastView's Color).
+     */
+    fun setCurrentColor(aci: Int) {
+        drawColor = if (aci == 256) null else aci
+        markupColor = if (aci == 256) 1 else aci
+        if (selection.isNotEmpty()) setSelectionColor(aci)
+        else status("New objects will be ${COLORS.firstOrNull { it.second == aci }?.first ?: "colour $aci"}")
+    }
+
+    // Layer tools
+    private val layerHistory = ArrayList<Map<String, Boolean>>()
+
+    private fun saveLayerState() {
+        val d = doc ?: return
+        layerHistory.add(d.layers.mapValues { it.value.visible })
+        if (layerHistory.size > 20) layerHistory.removeAt(0)
+    }
+
+    /** Layer Previous: undoes the last layer change made with these tools. */
+    fun layerPrevious() {
+        val d = doc ?: return
+        val st = layerHistory.removeLastOrNull() ?: run { status("No earlier layer state"); return }
+        for ((n, v) in st) d.layers[n]?.visible = v
+        layersChanged("Layers restored")
+    }
+
+    /** Turn All Layers On. */
+    fun allLayersOn() {
+        val d = doc ?: return
+        saveLayerState()
+        for (l in d.layers.values) l.visible = true
+        d.applyLayerChanges()
+        layersChanged("All layers on")
+    }
+
+    /** New layer: creates it and makes it current. */
+    fun newLayer(name: String, aci: Int = 7) {
+        val d = doc ?: return
+        val n = name.trim()
+        if (n.isEmpty()) return
+        d.ensureLayer(n, aci)
+        d.currentLayer = n
+        status("Layer \"$n\" created and made current")
+    }
+
+    private fun layersChanged(msg: String) {
+        rebuild()
+        status(msg)
+    }
 
     private fun addAll(list: List<Entity>) {
         val d = doc ?: return
@@ -1256,13 +1418,82 @@ class CadCore(private val dp: Float) {
         redraw()
     }
 
+    private var contTotal = 0.0
+    private var offsetEnt: Entity? = null
+    private var offsetDist = 0.0
+
+    /** A length measured in the current space, as drawing units (through the viewport when on a layout). */
+    private fun modelLen(v: Double, q: List<DoubleArray>): Double {
+        if (layoutCur == null) return v
+        val vp = measureVp(q) ?: return v
+        return v / vp.k
+    }
+
+    /**
+     * Dimension made of lines, arrow heads and text on layer DIMENSIONS: measures [len] along (ux, uy) between
+     * a and b, with the dimension line through p. Text shows the size in drawing units.
+     */
+    private fun buildDim(a: DoubleArray, b: DoubleArray, ux: Double, uy: Double, p: DoubleArray, ox: Double, oy: Double, len: Double): List<Entity> {
+        val d = doc!!
+        val nx = -uy; val ny = ux
+        val offA = (p[0] - a[0]) * nx + (p[1] - a[1]) * ny
+        val offB = (p[0] - b[0]) * nx + (p[1] - b[1]) * ny
+        val a2x = a[0] + nx * offA; val a2y = a[1] + ny * offA
+        val b2x = b[0] + nx * offB; val b2y = b[1] + ny * offB
+        // arrows point outwards from the middle
+        val dirx = b2x - a2x; val diry = b2y - a2y
+        val dl = hypot(dirx, diry).let { if (it == 0.0) 1.0 else it }
+        val vx = dirx / dl; val vy = diry / dl
+        val th = (12 * dp / scale).toDouble().coerceAtMost(dl / 3)
+        val L = "DIMENSIONS"
+        d.ensureLayer(L, 3)
+        val c = drawColor
+        val list = ArrayList<Entity>()
+        list.add(EntityOps.line(d, a2x + ox, a2y + oy, b2x + ox, b2y + oy, L, c))
+        fun ext(px0: Double, py0: Double, off: Double) {
+            if (abs(off) < 1e-12) return
+            val sg = if (off >= 0) 1 else -1
+            list.add(EntityOps.line(d, px0 + nx * th * 0.3 * sg + ox, py0 + ny * th * 0.3 * sg + oy,
+                px0 + nx * (off + th * 0.6 * sg) + ox, py0 + ny * (off + th * 0.6 * sg) + oy, L, c))
+        }
+        ext(a[0], a[1], offA); ext(b[0], b[1], offB)
+        val wv = th * 0.18
+        list.add(EntityOps.solid(d, a2x + ox, a2y + oy, a2x + vx * th - vy * wv + ox, a2y + vy * th + vx * wv + oy, a2x + vx * th + vy * wv + ox, a2y + vy * th - vx * wv + oy, L, c))
+        list.add(EntityOps.solid(d, b2x + ox, b2y + oy, b2x - vx * th - vy * wv + ox, b2y - vy * th + vx * wv + oy, b2x - vx * th + vy * wv + ox, b2y - vy * th - vx * wv + oy, L, c))
+        // text above the line, reading left to right
+        var ang = atan2(vy, vx) * 180 / PI
+        var sgn = 1.0
+        if (ang > 90.001 || ang <= -90) { ang += 180; sgn = -1.0 }
+        if (ang >= 180) ang -= 360
+        val up = th * 0.4 * sgn
+        val mx = (a2x + b2x) / 2 + -vy * up; val my = (a2y + b2y) / 2 + vx * up
+        val (f, _) = convFactor()
+        val txt = f3(modelLen(len, listOf(a, b)) * f)
+        list.add(EntityOps.textAt(d, mx + ox, my + oy, th, txt, ang, true, L, c))
+        return list
+    }
+
+    /** Finishes a polyline being drawn ([closed]: join the last point to the first). */
+    private fun commitPolyline(closed: Boolean) {
+        val d = doc ?: return
+        if (pts.size < 2) { pts.clear(); redraw(); return }
+        val ox = if (layoutCur != null) 0.0 else d.originX
+        val oy = if (layoutCur != null) 0.0 else d.originY
+        val arr = DoubleArray(pts.size * 2) { i -> pts[i / 2][i % 2] + if (i % 2 == 0) ox else oy }
+        val n = pts.size
+        pts.clear()
+        add(EntityOps.polyline(d, arr, "0", drawColor, closed))
+        status("Polyline added ($n points${if (closed) ", closed" else ""}). Tap to start another")
+    }
+
     private fun parseNum(t: String): Double? = t.trim().replace(',', '.').removeSuffix("°").removeSuffix("x").trim().toDoubleOrNull()
 
     fun tap(x: Float, y: Float) {
         val d = doc ?: return
         val inLayout = layoutCur != null
-        if (inLayout && tool !in MEASURE_TOOLS) {
-            status("Editing and markup work in Model. Switch back to Model under Layouts")
+        if (inLayout && tool !in MEASURE_TOOLS && !(tool in CREATE_TOOLS && canDrawHere()) && tool !in setOf(LAYER_OFF, LAYER_ISO, LAYER_CUR)) {
+            status(if (tool in CREATE_TOOLS) "This layout's objects are kept in a part of the file the app can't change. Draw in Model or on the main layout"
+                   else "Selecting and editing objects work in Model. Drawing, markup and measuring work here too")
             return
         }
         val ox = if (inLayout) 0.0 else d.originX
@@ -1327,16 +1558,15 @@ class CadCore(private val dp: Float) {
                 val (e, pr) = h
                 val loc = localOf(x, y)
                 if (tool == RADIUS) {
-                    val seg = IntArray(1)
-                    primDist(pr, mp[0], mp[1], tol, seg)
-                    val arc = (pr as? LinePrim)?.let { arcAt(it, seg[0]) }
+                    val hp = hitArc(mp[0], mp[1], tol)
+                    val arc = hp?.second
                     if (arc == null) { status("That isn't a circle or arc"); return }
                     val r = arc[2]
                     val txt = if (arc[4] == 1.0)
                         "R ${lenText(r)}   Ø ${lenText(2 * r)}   Circumference ${lenText(2 * PI * r)}   Area ${areaText(PI * r * r)}"
                     else "R ${lenText(r)}   Ø ${lenText(2 * r)}   Arc length ${lenText(r * arc[3])}   Angle ${angText(arc[3])}"
                     status(txt)
-                    record(RADIUS, emptyList(), "R ${lenText(r)}", loc[0], loc[1], e, vp)
+                    record(RADIUS, emptyList(), "R ${lenText(r)}", loc[0], loc[1], hp!!.first, vp)
                 } else {
                     var len = 0.0
                     var area = 0.0
@@ -1375,7 +1605,7 @@ class CadCore(private val dp: Float) {
                 val p = snap(x, y)
                 if (pts.isEmpty()) { pts.add(p); status("Tap the end point") } else {
                     val a = pts.last()
-                    add(EntityOps.line(d, a[0] + ox, a[1] + oy, p[0] + ox, p[1] + oy, "0", null))
+                    add(EntityOps.line(d, a[0] + ox, a[1] + oy, p[0] + ox, p[1] + oy, "0", drawColor))
                     pts.clear(); pts.add(p)
                     status("Line added (${lenText(hypot(p[0] - a[0], p[1] - a[1]))}). Tap the next point, or pick another tool to stop")
                 }
@@ -1386,7 +1616,7 @@ class CadCore(private val dp: Float) {
                     val c = pts[0]
                     val r = hypot(p[0] - c[0], p[1] - c[1])
                     pts.clear()
-                    if (r > 0) add(EntityOps.circle(d, c[0] + ox, c[1] + oy, r, "0", null))
+                    if (r > 0) add(EntityOps.circle(d, c[0] + ox, c[1] + oy, r, "0", drawColor))
                     status("Circle added (radius ${lenText(r)}). Tap a new centre")
                 }
             }
@@ -1397,7 +1627,7 @@ class CadCore(private val dp: Float) {
                 onAskText?.invoke(if (note) "Add note" else "Add text") { str ->
                     if (str.isNotBlank()) {
                         if (note) d.ensureLayer("MARKUP", 1)
-                        add(EntityOps.text(d, p[0] + ox, p[1] + oy, h.toDouble(), str.trim(), if (note) "MARKUP" else "0", if (note) mk else null))
+                        add(EntityOps.text(d, p[0] + ox, p[1] + oy, h.toDouble(), str.trim(), if (note) "MARKUP" else "0", if (note) mk else drawColor))
                         status(if (note) "Note added" else "Text added")
                     }
                 }
@@ -1467,57 +1697,228 @@ class CadCore(private val dp: Float) {
                     }
                 }
             }
-            DIM -> {
+            DIM, DIM_LINEAR -> {
                 val p = snap(x, y)
                 pts.add(p)
                 when (pts.size) {
                     1 -> status("Tap the second point")
-                    2 -> status("Tap where the dimension line should go")
+                    2 -> status(if (tool == DIM) "Tap where the dimension line should go"
+                                else "Tap where the dimension line should go: above/below for a horizontal size, left/right for a vertical one")
                     else -> {
                         val a = pts[0]; val b = pts[1]
                         pts.clear()
-                        val len = hypot(b[0] - a[0], b[1] - a[1])
-                        if (len <= 0) { status("Tap two different points"); return }
-                        val ux = (b[0] - a[0]) / len; val uy = (b[1] - a[1]) / len
-                        val nx = -uy; val ny = ux
-                        val off = (p[0] - a[0]) * nx + (p[1] - a[1]) * ny
-                        val a2x = a[0] + nx * off; val a2y = a[1] + ny * off
-                        val b2x = b[0] + nx * off; val b2y = b[1] + ny * off
-                        val th = (12 * dp / scale).toDouble().coerceAtMost(len / 3)
-                        val arrow = th
-                        val ext = th * 0.6 * (if (off >= 0) 1 else -1)
-                        val gap = th * 0.3 * (if (off >= 0) 1 else -1)
+                        var ux: Double; var uy: Double
+                        if (tool == DIM) {
+                            val len = hypot(b[0] - a[0], b[1] - a[1])
+                            if (len <= 0) { status("Tap two different points"); return }
+                            ux = (b[0] - a[0]) / len; uy = (b[1] - a[1]) / len
+                        } else {
+                            val mx = (a[0] + b[0]) / 2; val my = (a[1] + b[1]) / 2
+                            if (abs(p[1] - my) >= abs(p[0] - mx)) { ux = 1.0; uy = 0.0 } else { ux = 0.0; uy = 1.0 }
+                        }
+                        val len = abs((b[0] - a[0]) * ux + (b[1] - a[1]) * uy)
+                        if (len <= 0) { status("Those points have no size in that direction"); return }
+                        addAll(buildDim(a, b, ux, uy, p, ox, oy, len))
+                        status("Dimension ${lenText(modelLen(len, listOf(a, b)))} added. Tap the next first point")
+                    }
+                }
+            }
+            POLYLINE -> {
+                val p = snap(x, y)
+                if (pts.size >= 2 && hypot(sx(p[0]) - sx(pts[0][0]), sy(p[1]) - sy(pts[0][1])) < 14 * dp) {
+                    commitPolyline(true); return
+                }
+                if (pts.isNotEmpty() && hypot(sx(p[0]) - sx(pts.last()[0]), sy(p[1]) - sy(pts.last()[1])) < 6 * dp) {
+                    commitPolyline(false); return
+                }
+                pts.add(p)
+                status(if (pts.size == 1) "Tap the next point" else
+                    "${pts.size} points. Tap the first point to close, tap the last point again (or pick another tool) to finish")
+            }
+            ARC -> {
+                pts.add(snap(x, y))
+                when (pts.size) {
+                    1 -> status("Tap a point on the arc")
+                    2 -> status("Tap the end of the arc")
+                    else -> {
+                        val (p1, p2, p3) = Triple(pts[0], pts[1], pts[2])
+                        pts.clear()
+                        val c = circumcircle(p1[0], p1[1], p2[0], p2[1], p3[0], p3[1]) ?: run { status("The three points are in a line"); return }
+                        val ccw = (p2[0] - p1[0]) * (p3[1] - p1[1]) - (p2[1] - p1[1]) * (p3[0] - p1[0]) > 0
+                        fun deg(q: DoubleArray) = atan2(q[1] - c[1], q[0] - c[0]) * 180 / PI
+                        val a0 = if (ccw) deg(p1) else deg(p3)
+                        val a1 = if (ccw) deg(p3) else deg(p1)
+                        add(EntityOps.arc(d, c[0] + ox, c[1] + oy, c[2], a0, a1, "0", drawColor))
+                        status("Arc added (radius ${lenText(modelLen(c[2], listOf(p1, p3)))}). Tap a new start point")
+                    }
+                }
+            }
+            ELLIPSE -> {
+                pts.add(snap(x, y))
+                when (pts.size) {
+                    1 -> status("Tap the end of one axis")
+                    2 -> status("Tap the other axis (its distance from the first)")
+                    else -> {
+                        val c = pts[0]; val e1 = pts[1]; val e2 = pts[2]
+                        pts.clear()
+                        var mx = e1[0] - c[0]; var my = e1[1] - c[1]
+                        val a = hypot(mx, my)
+                        if (a <= 0) { status("Tap a point away from the centre"); return }
+                        // distance of the third point from the first axis
+                        var bLen = abs((e2[0] - c[0]) * (-my / a) + (e2[1] - c[1]) * (mx / a))
+                        if (bLen <= 0) bLen = hypot(e2[0] - c[0], e2[1] - c[1])
+                        if (bLen <= 0) { status("Tap a point away from the first axis"); return }
+                        var ratio = bLen / a
+                        if (ratio > 1) { val nx = -my / a * bLen; val ny = mx / a * bLen; mx = nx; my = ny; ratio = a / bLen }
+                        add(EntityOps.ellipse(d, c[0] + ox, c[1] + oy, mx, my, ratio, "0", drawColor))
+                        status("Ellipse added. Tap a new centre")
+                    }
+                }
+            }
+            CONT -> {
+                val p = snap(x, y)
+                if (pts.isEmpty()) { pts.add(p); contTotal = 0.0; status("Tap the next point. Each part is measured and a running total is kept"); return }
+                val last = pts.last()
+                val e = evaluate(DIST, listOf(last, p)) ?: return
+                record(DIST, listOf(last, p), e.label, e.lx, e.ly)
+                contTotal += modelLen(hypot(p[0] - last[0], p[1] - last[1]), listOf(last, p))
+                pts.clear(); pts.add(p)
+                status("Part ${e.label}   Total ${lenText(contTotal)}   (pick another tool to stop)")
+            }
+            DIM_RADIUS, DIM_DIAMETER -> {
+                val pick = modelPick(x, y)
+                val tapLoc = localOf(x, y)
+                val (mp, tol, vp) = pick ?: run { status("Tap a circle or arc"); return }
+                val arc = hitArc(mp[0], mp[1], tol)?.second ?: run { status("That isn't a circle or arc"); return }
+                // circle in the current space
+                val k = vp?.k ?: 1.0
+                val dd = doc!!
+                val cx: Double; val cy: Double
+                if (vp != null) {
+                    val px = vp.cx - vp.k * (vp.mx - dd.originX); val py = vp.cy - vp.k * (vp.my - dd.originY)
+                    cx = arc[0] * k + px; cy = arc[1] * k + py
+                } else { cx = arc[0]; cy = arc[1] }
+                val r = arc[2] * k
+                val ang = atan2(tapLoc[1] - cy, tapLoc[0] - cx)
+                val ex = cx + r * cos(ang); val ey = cy + r * sin(ang)
+                val th = (12 * dp / scale).toDouble()
+                val L = "DIMENSIONS"
+                d.ensureLayer(L, 3)
+                val list = ArrayList<Entity>()
+                val dia = tool == DIM_DIAMETER
+                val sx0 = if (dia) cx - r * cos(ang) else cx; val sy0 = if (dia) cy - r * sin(ang) else cy
+                // leader through the circle, continuing outside to the text
+                val ox2 = ex + th * 2.5 * cos(ang); val oy2 = ey + th * 2.5 * sin(ang)
+                list.add(EntityOps.line(d, sx0 + ox, sy0 + oy, ox2 + ox, oy2 + oy, L, drawColor))
+                val wv = th * 0.18
+                val ux = cos(ang); val uy = sin(ang)
+                list.add(EntityOps.solid(d, ex + ox, ey + oy, ex - ux * th - uy * wv + ox, ey - uy * th + ux * wv + oy, ex - ux * th + uy * wv + ox, ey - uy * th - ux * wv + oy, L, drawColor))
+                if (dia) {
+                    val bx = cx - r * ux; val by = cy - r * uy
+                    list.add(EntityOps.solid(d, bx + ox, by + oy, bx + ux * th - uy * wv + ox, by + uy * th + ux * wv + oy, bx + ux * th + uy * wv + ox, by + uy * th - ux * wv + oy, L, drawColor))
+                }
+                val (f, _) = convFactor()
+                val value = (if (dia) 2 * arc[2] else arc[2]) * f
+                val txt = (if (dia) "Ø" else "R") + f3(value)
+                val right = cos(ang) >= 0
+                val tw = txt.length * th * 0.6
+                list.add(EntityOps.textAt(d, (if (right) ox2 + th * 0.3 else ox2 - th * 0.3 - tw) + ox, oy2 - th / 2 + oy, th, txt, 0.0, false, L, drawColor))
+                addAll(list)
+                status("${if (dia) "Diameter" else "Radius"} dimension $txt added")
+            }
+            DIM_ANGULAR -> {
+                pts.add(snap(x, y))
+                when (pts.size) {
+                    1 -> status("Tap the corner")
+                    2 -> status("Tap a point on the second side")
+                    else -> {
+                        val p1 = pts[0]; val v = pts[1]; val p3 = pts[2]
+                        pts.clear()
+                        val a1 = atan2(p1[1] - v[1], p1[0] - v[0]); val a3 = atan2(p3[1] - v[1], p3[0] - v[0])
+                        var sweep = a3 - a1
+                        while (sweep <= -PI) sweep += 2 * PI
+                        while (sweep > PI) sweep -= 2 * PI
+                        val start = if (sweep >= 0) a1 else a3
+                        val ang = abs(sweep)
+                        val r = minOf(hypot(p1[0] - v[0], p1[1] - v[1]), hypot(p3[0] - v[0], p3[1] - v[1])) * 0.6
+                        if (r <= 0) { status("Tap points away from the corner"); return }
                         val L = "DIMENSIONS"
                         d.ensureLayer(L, 3)
+                        val th = (12 * dp / scale).toDouble()
+                        val mid = start + ang / 2
                         val list = ArrayList<Entity>()
-                        list.add(EntityOps.line(d, a2x + ox, a2y + oy, b2x + ox, b2y + oy, L, null))
-                        if (abs(off) > 1e-12) {
-                            list.add(EntityOps.line(d, a[0] + nx * gap + ox, a[1] + ny * gap + oy, a2x + nx * ext + ox, a2y + ny * ext + oy, L, null))
-                            list.add(EntityOps.line(d, b[0] + nx * gap + ox, b[1] + ny * gap + oy, b2x + nx * ext + ox, b2y + ny * ext + oy, L, null))
-                        }
-                        val wv = arrow * 0.18
-                        list.add(EntityOps.solid(d, a2x + ox, a2y + oy, a2x + ux * arrow - nx * wv + ox, a2y + uy * arrow - ny * wv + oy, a2x + ux * arrow + nx * wv + ox, a2y + uy * arrow + ny * wv + oy, L, null))
-                        list.add(EntityOps.solid(d, b2x + ox, b2y + oy, b2x - ux * arrow - nx * wv + ox, b2y - uy * arrow - ny * wv + oy, b2x - ux * arrow + nx * wv + ox, b2y - uy * arrow + ny * wv + oy, L, null))
-                        // text above the line, reading left to right
-                        var ang = atan2(uy, ux) * 180 / PI
-                        var sgn = 1.0
-                        if (ang > 90.001 || ang <= -90) { ang += 180; sgn = -1.0 }
-                        if (ang >= 180) ang -= 360
-                        val up = th * 0.4 * sgn
-                        val mx = (a2x + b2x) / 2 + nx * up; val my = (a2y + b2y) / 2 + ny * up
-                        val (f, _) = convFactor()
-                        val txt = f3(len * f)
-                        list.add(EntityOps.textAt(d, mx + ox, my + oy, th, txt, ang, true, L, null))
+                        list.add(EntityOps.arc(d, v[0] + ox, v[1] + oy, r, start * 180 / PI, (start + ang) * 180 / PI, L, drawColor))
+                        val txt = fixed(ang * 180 / PI, 2.coerceAtMost(decimals)) + "°"
+                        val tr = r + th
+                        val tw = txt.length * th * 0.6
+                        list.add(EntityOps.textAt(d, v[0] + tr * cos(mid) + ox - (if (cos(mid) < 0) tw else 0.0), v[1] + tr * sin(mid) + oy - th / 2, th, txt, 0.0, false, L, drawColor))
                         addAll(list)
-                        status("Dimension ${lenText(len)} added. Tap the next first point")
+                        status("Angle dimension $txt added")
+                    }
+                }
+            }
+            OFFSET -> {
+                val oe = offsetEnt
+                if (oe == null) {
+                    val e = hit(x, y) ?: run { status("Tap a line, circle, arc or polyline to offset"); return }
+                    if (e.type !in setOf("LINE", "CIRCLE", "ARC", "LWPOLYLINE")) { status("Offset works on lines, circles, arcs and straight polylines"); return }
+                    selection.clear(); selection.add(e)
+                    onAskText?.invoke("Offset distance (${drawingUnit().ifEmpty { "drawing units" }})") { str ->
+                        val v = parseNum(str)
+                        if (v == null || v <= 0) { status("Enter a distance"); selection.clear(); redraw(); return@invoke }
+                        offsetEnt = e; offsetDist = v
+                        status("Tap the side to offset towards")
+                        redraw()
+                    }
+                } else {
+                    val p = localOf(x, y)
+                    val res = EntityOps.offset(d, oe, offsetDist, p[0] + ox, p[1] + oy)
+                    offsetEnt = null
+                    selection.clear()
+                    if (res == null) status("This object can't be offset (curved polyline or tilted plane)")
+                    else { add(res); status("Offset added. Tap the next object") }
+                }
+            }
+            LAYER_OFF, LAYER_ISO, LAYER_CUR -> {
+                val pick = modelPick(x, y) ?: run { status("Tap an object inside a viewport, or in Model"); return }
+                val (mp, tol, _) = pick
+                val e = hitLocal(mp[0], mp[1], tol)?.first ?: run { status("No object there"); return }
+                val name = e.layerName
+                when (tool) {
+                    LAYER_CUR -> { d.currentLayer = name; status("Current layer: $name (new objects go on it)") }
+                    LAYER_OFF -> { saveLayerState(); d.layer(name).visible = false; layersChanged("Layer \"$name\" turned off. Layer Previous brings it back") }
+                    else -> {
+                        saveLayerState()
+                        for (l in d.layers.values) l.visible = l.name == name
+                        layersChanged("Only layer \"$name\" is on. Layer Previous or Turn All Layers On brings the rest back")
                     }
                 }
             }
             MOVE, COPY, ROTATE, SCALE -> {
                 if (selection.isEmpty()) { status("Select objects first with the Select tool"); return }
                 val p = snap(x, y)
+                if (tool == ROTATE && pts.isNotEmpty()) {
+                    val b0 = pts[0]
+                    val near = hypot(sx(p[0]) - sx(b0[0]), sy(p[1]) - sy(b0[1])) < 20 * dp
+                    if (!near) {
+                        // second point sets the angle (measured anticlockwise from the base point's right)
+                        val ang = atan2(p[1] - b0[1], p[0] - b0[0]) * 180 / PI
+                        pts.clear()
+                        val n = selection.size
+                        editSelection { EntityOps.transform(it, b0[0] + ox, b0[1] + oy, ang, 1.0) }
+                        status("Rotated $n object${if (n == 1) "" else "s"} by ${fixed(ang, 2)}°. Tap a new base point to rotate again")
+                        redraw()
+                        return
+                    }
+                }
+                if (tool == ROTATE && pts.isEmpty()) {
+                    pts.add(p)
+                    status("Drag or tap to set the angle (the selection turns with it). Tap the base point again to type an angle")
+                    redraw()
+                    return
+                }
                 if (tool == ROTATE || tool == SCALE) {
-                    val bx = p[0] + ox; val by = p[1] + oy
+                    val bx = (if (tool == ROTATE) pts[0][0] else p[0]) + ox; val by = (if (tool == ROTATE) pts[0][1] else p[1]) + oy
                     pts.clear(); pts.add(p)
                     redraw()
                     val n = selection.size

@@ -117,29 +117,40 @@ class MainActivity : AppCompatActivity() {
         val C = CadCore
         cats = listOf(
             Cat("Annotation", R.drawable.ic_cat_annot,
-                listOf("Pen" to tool(C.PEN), "Note" to tool(C.NOTE), "Text" to tool(C.TEXT), "Rectangle" to tool(C.RECT),
-                    "Cloud" to tool(C.CLOUD), "Arrow" to tool(C.ARROW), "Colour" to { pickColor("Markup colour") { cad.core.markupColor = it } }),
-                listOf(C.PEN, C.NOTE, C.TEXT, C.RECT, C.CLOUD, C.ARROW, null)),
+                listOf("Sketch" to tool(C.PEN), "Note" to tool(C.NOTE), "Text" to tool(C.TEXT), "Arrow" to tool(C.ARROW),
+                    "Revcloud" to tool(C.CLOUD), "Rectangle" to tool(C.RECT), "Colour" to { pickColor("Markup colour") { cad.core.markupColor = it } }),
+                listOf(C.PEN, C.NOTE, C.TEXT, C.ARROW, C.CLOUD, C.RECT, null)),
             Cat("Draw", R.drawable.ic_cat_draw,
-                listOf("Line" to tool(C.LINE), "Circle" to tool(C.CIRCLE), "Dimension" to tool(C.DIM)),
-                listOf(C.LINE, C.CIRCLE, C.DIM)),
+                listOf("Polyline" to tool(C.POLYLINE), "Line" to tool(C.LINE), "Text" to tool(C.TEXT), "Circle" to tool(C.CIRCLE),
+                    "Arc" to tool(C.ARC), "Rectangle" to tool(C.RECT), "Ellipse" to tool(C.ELLIPSE), "Sketch" to tool(C.PEN),
+                    "Leader" to tool(C.ARROW), "Revcloud" to tool(C.CLOUD)),
+                listOf(C.POLYLINE, C.LINE, C.TEXT, C.CIRCLE, C.ARC, C.RECT, C.ELLIPSE, C.PEN, C.ARROW, C.CLOUD)),
             Cat("Edit", R.drawable.ic_cat_edit,
                 listOf("Pan" to tool(C.PAN), "Select" to tool(C.SELECT), "Move" to tool(C.MOVE), "Copy" to tool(C.COPY),
-                    "Rotate" to tool(C.ROTATE), "Scale" to tool(C.SCALE),
-                    "Colour" to { pickColor("Colour of selected objects") { cad.core.setSelectionColor(it) } },
+                    "Rotate" to tool(C.ROTATE), "Scale" to tool(C.SCALE), "Offset" to tool(C.OFFSET),
                     "Delete" to { cad.deleteSelection() }),
-                listOf(C.PAN, C.SELECT, C.MOVE, C.COPY, C.ROTATE, C.SCALE, null, null)),
+                listOf(C.PAN, C.SELECT, C.MOVE, C.COPY, C.ROTATE, C.SCALE, C.OFFSET, null)),
+            Cat("Layer", R.drawable.ic_cat_layer,
+                listOf("Layer List" to { showLayers() }, "New layer" to { newLayer() }, "Layer Off" to tool(C.LAYER_OFF),
+                    "Off Other layers" to tool(C.LAYER_ISO), "Layer Previous" to { cad.core.layerPrevious() },
+                    "All Layers On" to { cad.core.allLayersOn() }, "Make Current" to tool(C.LAYER_CUR)),
+                listOf(null, null, C.LAYER_OFF, C.LAYER_ISO, null, null, C.LAYER_CUR)),
             Cat("Measure", R.drawable.ic_cat_measure,
-                listOf("Distance" to tool(C.DIST), "Area" to tool(C.AREA), "Angle" to tool(C.ANGLE), "Radius" to tool(C.RADIUS),
-                    "Length" to tool(C.LENGTH), "X,Y" to tool(C.COORD), "Results" to { showRecords() },
-                    "Clear" to { cad.core.clearMarks() }, "Units" to { showUnits() }),
-                listOf(C.DIST, C.AREA, C.ANGLE, C.RADIUS, C.LENGTH, C.COORD, null, null, null)),
-            Cat("Layer", R.drawable.ic_cat_layer, emptyList(), emptyList()),
+                listOf("Distance" to tool(C.DIST), "Continuous" to tool(C.CONT), "Area" to tool(C.AREA), "ID Point" to tool(C.COORD),
+                    "Arc Length" to tool(C.RADIUS), "Entity" to tool(C.LENGTH), "Angle" to tool(C.ANGLE),
+                    "Result" to { showRecords() }, "Clear" to { cad.core.clearMarks() }, "Precision" to { showUnits() }),
+                listOf(C.DIST, C.CONT, C.AREA, C.COORD, C.RADIUS, C.LENGTH, C.ANGLE, null, null, null)),
+            Cat("Dimension", R.drawable.ic_cat_dim,
+                listOf("Aligned" to tool(C.DIM), "Linear" to tool(C.DIM_LINEAR), "Angular" to tool(C.DIM_ANGULAR),
+                    "Radius" to tool(C.DIM_RADIUS), "Diameter" to tool(C.DIM_DIAMETER)),
+                listOf(C.DIM, C.DIM_LINEAR, C.DIM_ANGULAR, C.DIM_RADIUS, C.DIM_DIAMETER)),
+            Cat("Color", R.drawable.ic_cat_color, emptyList(), emptyList()),
+            Cat("Tool", R.drawable.ic_cat_tools,
+                listOf("Find" to { findText() }, "Share image" to { shareImage() }, "Share PDF" to { sharePdf() },
+                    "Background" to { cad.darkBg = !cad.darkBg }, "Recent" to { showRecentDialog() },
+                    "Close drawing" to { closeDrawing() }, "About" to { showAbout() }),
+                listOf(null, null, null, null, null, null, null)),
             Cat("Layout", R.drawable.ic_cat_layout, emptyList(), emptyList()),
-            Cat("Tools", R.drawable.ic_cat_tools,
-                listOf("Find text" to { findText() }, "Share image" to { shareImage() }, "Share PDF" to { sharePdf() },
-                    "Background" to { cad.darkBg = !cad.darkBg }, "Recent" to { showRecentDialog() }, "About" to { showAbout() }),
-                listOf(null, null, null, null, null, null)),
         )
         val row = findViewById<LinearLayout>(R.id.catRow)
         val dpx = resources.displayMetrics.density
@@ -179,8 +190,13 @@ class MainActivity : AppCompatActivity() {
     private fun onCategory(i: Int) {
         if (cad.doc == null) { toastNoDoc(); return }
         when (cats[i].label) {
-            "Layer" -> { showLayers(); return }
             "Layout" -> { showLayouts(); return }
+            "Color" -> {
+                pickColor(if (cad.core.selectionCount > 0) "Colour of the selected objects (and new ones)" else "Colour of new objects") {
+                    cad.core.setCurrentColor(it)
+                }
+                return
+            }
         }
         openCat = if (openCat == i) -1 else i
         refreshBars()
@@ -198,7 +214,8 @@ class MainActivity : AppCompatActivity() {
         for ((i, v) in catViews.withIndex()) {
             val active = i == openCat || cats[i].toolIds.contains(cad.tool) && cad.tool != CadCore.PAN
             val g = v as LinearLayout
-            (g.getChildAt(0) as ImageView).setColorFilter(if (active) accent else 0xFFFFFFFF.toInt())
+            val iv = g.getChildAt(0) as ImageView
+            if (cats[i].label == "Color") iv.clearColorFilter() else iv.setColorFilter(if (active) accent else 0xFFFFFFFF.toInt())
             (g.getChildAt(1) as TextView).setTextColor(if (active) accent else dim)
         }
         val sub = findViewById<View>(R.id.subScroll)
@@ -415,7 +432,7 @@ class MainActivity : AppCompatActivity() {
     private var pdfOrient = 0 // 0 = auto, 1 = portrait, 2 = landscape
     private var pdfMono = false
     private var pdfWhole = true
-    private var pdfSmall = true
+    private var pdfQuality = 0
 
     /** PDF settings like DWG FastView: paper size, orientation, colour, and what to print. */
     private fun sharePdf() {
@@ -440,20 +457,52 @@ class MainActivity : AppCompatActivity() {
         spinner("Orientation", listOf("Automatic", "Portrait", "Landscape"), pdfOrient) { pdfOrient = it }
         spinner("Colour", listOf("Colour", "Black and white"), if (pdfMono) 1 else 0) { pdfMono = it == 1 }
         spinner("Print", listOf("Whole drawing / sheet", "What is on screen"), if (pdfWhole) 0 else 1) { pdfWhole = it == 0 }
-        spinner("File size", listOf("Small (compressed picture, 200 dpi)", "Sharp vector (larger file)"), if (pdfSmall) 0 else 1) { pdfSmall = it == 0 }
+        spinner("Quality", listOf("High: sharp text (300 dpi, a few MB)", "Small file (200 dpi, compressed)", "Vector lines (zoomable, can be large)"), pdfQuality) { pdfQuality = it }
         MaterialAlertDialogBuilder(this)
             .setTitle("Export PDF")
             .setView(box)
             .setPositiveButton("Share") { _, _ ->
                 val f = File(shareDir(), baseName() + ".pdf")
                 FileOutputStream(f).use {
-                    cad.exportPdf(it, paperSizes[pdfPaper].second, when (pdfOrient) { 1 -> false; 2 -> true; else -> null }, pdfMono, pdfWhole, pdfSmall)
+                    cad.exportPdf(it, paperSizes[pdfPaper].second, when (pdfOrient) { 1 -> false; 2 -> true; else -> null }, pdfMono, pdfWhole, pdfQuality)
                 }
                 status.text = "PDF ready: ${f.length() / 1024} KB"
                 shareFile(f, "application/pdf")
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    /** Quit the drawing: back to the start screen (asks first when there are unsaved changes). */
+    private fun closeDrawing() {
+        if (cad.doc == null) return
+        fun doClose() {
+            cad.core.closeDocument()
+            openCat = -1
+            refreshBars()
+            findViewById<View>(R.id.empty).visibility = View.VISIBLE
+            findViewById<View>(R.id.topBar).visibility = View.GONE
+            toolbar.subtitle = null
+            updateTitle()
+            status.text = "Open a DWG or DXF drawing"
+            showRecent()
+        }
+        if (cad.core.modified) {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Close drawing?")
+                .setMessage("Your changes are not saved.")
+                .setPositiveButton("Close without saving") { _, _ -> doClose() }
+                .setNeutralButton("Save first") { _, _ -> saveCurrent() }
+                .setNegativeButton("Cancel", null)
+                .show()
+        } else doClose()
+    }
+
+    private fun newLayer() {
+        askText("New layer name") { name ->
+            if (name.isBlank()) return@askText
+            pickColor("Colour of layer \"${name.trim()}\"") { aci -> cad.core.newLayer(name, if (aci == 256) 7 else aci) }
+        }
     }
 
     private fun pickColor(title: String, cb: (Int) -> Unit) {
@@ -542,7 +591,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun askText(title: String, cb: (String) -> Unit) {
         val pad = (20 * resources.displayMetrics.density).toInt()
-        val numeric = title.startsWith("Rotate") || title.startsWith("Scale")
+        val numeric = title.startsWith("Rotate") || title.startsWith("Scale") || title.startsWith("Offset")
         val input = EditText(this).apply {
             hint = if (numeric) "Number" else "Type here"
             if (numeric) inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED

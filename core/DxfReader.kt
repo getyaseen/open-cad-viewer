@@ -250,11 +250,12 @@ object DxfReader {
             if (ents.isEmpty()) continue
             val lim = r.limits?.takeIf { it[2] - it[0] > 0 && it[3] - it[1] > 0 && it.all { v -> abs(v) < 1e9 } }
             val l = Layout(r.name, r.order, ents, lim)
+            if (bn.equals("*Paper_Space", true)) { l.editable = true; doc.psOwner = r.br }
             doc.layouts.add(l)
             if (tilemode == 0 && bn.equals("*Paper_Space", true)) doc.startLayout = l
         }
         if (doc.layouts.isEmpty() && paperEnts.isNotEmpty()) {
-            doc.layouts.add(Layout("Layout1", 1, paperEnts, null))
+            doc.layouts.add(Layout("Layout1", 1, paperEnts, null).also { it.editable = true })
             if (tilemode == 0) doc.startLayout = doc.layouts[0]
         }
         val model = entities.count { !it.paper }

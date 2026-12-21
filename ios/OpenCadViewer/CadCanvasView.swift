@@ -354,7 +354,7 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     func cache(for b: Batch) -> BatchCache {
-        if cacheVersion != core.version { caches.removeAll(); cacheVersion = core.version }
+        if cacheVersion != core.cacheVersion { caches.removeAll(); cacheVersion = core.cacheVersion }
         if let hit = caches.first(where: { $0.0 === b }) { return hit.1 }
         let c = BatchCache(b)
         caches.append((b, c))
@@ -447,10 +447,10 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
 
     /// A one-page PDF on white paper. [paper] in points (A4 = 595 x 842); [landscape] nil = match the screen;
     /// [mono] prints everything black; [whole] fits the whole drawing or layout sheet instead of the current view.
-    /// [compressed] (default): the page is one JPEG picture at up to 200 dpi, a small file whatever the drawing;
-    /// otherwise vector lines, only those on the page.
+    /// [quality] 0 (default): lossless picture at up to 300 dpi, text stays sharp (a few MB);
+    /// 1: small JPEG picture at 200 dpi; 2: vector lines, only those on the page.
     func exportPDF(to url: URL, paper: CGSize = CGSize(width: 595, height: 842), landscape: Bool? = nil,
-                   mono: Bool = false, whole: Bool = false, compressed: Bool = true) throws {
+                   mono: Bool = false, whole: Bool = false, quality: Int = 0) throws {
         let w = max(bounds.width, 1), h = max(bounds.height, 1)
         let land = landscape ?? (w >= h)
         let long = max(paper.width, paper.height), short = min(paper.width, paper.height)
@@ -460,9 +460,11 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
         let v = core.pdfView(pw: Float(pw), ph: Float(ph), vw: Int32(w), vh: Int32(h), whole: whole)
         PrintMode.shared.mono = mono
         defer { PrintMode.shared.mono = false }
-        if compressed {
-            // up to 200 dpi, but never more than ~16 million pixels (memory)
-            let k = min(200.0 / 72.0, (16_000_000.0 / Double(page.width * page.height)).squareRoot())
+        if quality == 0 || quality == 1 {
+            // lossless: up to 300 dpi (~25 million pixels at most); small: 200 dpi (~16 million)
+            let dpi = quality == 0 ? 300.0 : 200.0
+            let maxPx = quality == 0 ? 20_000_000.0 : 16_000_000.0
+            let k = min(dpi / 72.0, (maxPx / Double(page.width * page.height)).squareRoot())
             let iw = Int(Double(page.width) * k), ih = Int(Double(page.height) * k)
             let format = UIGraphicsImageRendererFormat.default()
             format.scale = 1
@@ -479,8 +481,13 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
                 core.renderView(p: p, s: v.get(index: 0) * kk, tx: v.get(index: 1) * kk, ty: v.get(index: 2) * kk,
                                 dark: false, w: Int32(pw * kf), h: Int32(ph * kf))
             }
-            guard let jpeg = img.jpegData(compressionQuality: 0.8) else { throw CocoaError(.fileWriteUnknown) }
-            try JpegPdf.page(jpeg: jpeg, imgW: iw, imgH: ih, pageW: page.width, pageH: page.height).write(to: url)
+            if quality == 1 {
+                guard let jpeg = img.jpegData(compressionQuality: 0.8) else { throw CocoaError(.fileWriteUnknown) }
+                try JpegPdf.page(jpeg: jpeg, filter: "DCTDecode", imgW: iw, imgH: ih, pageW: page.width, pageH: page.height).write(to: url)
+                return
+            }
+            guard let z = JpegPdf.zlibRGB(img, iw, ih) else { throw CocoaError(.fileWriteUnknown) }
+            try JpegPdf.page(jpeg: z, filter: "FlateDecode", imgW: iw, imgH: ih, pageW: page.width, pageH: page.height).write(to: url)
             return
         }
         try UIGraphicsPDFRenderer(bounds: page).writePDF(to: url) { r in
@@ -544,7 +551,7 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
 
     @objc private func onPan(_ g: UIPanGestureRecognizer) {
         let p = g.location(in: self)
-        if core.tool == 5 && core.layout == nil {
+        if core.tool == 5 && core.canDrawHere() {
             switch g.state {
             case .began: core.penBegin(x: Float(p.x), y: Float(p.y))
             case .changed: core.penMove(x: Float(p.x), y: Float(p.y))
@@ -630,7 +637,47 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
 
 /// A one-page PDF holding one JPEG picture (the same file layout as the Android app's PdfWriter).
 enum JpegPdf {
-    static func page(jpeg: Data, imgW: Int, imgH: Int, pageW: CGFloat, pageH: CGFloat) -> Data {
+    /// The picture's pixels as 8-bit RGB rows, zlib-compressed (lossless) for a FlateDecode PDF image.
+    static func zlibRGB(_ img: UIImage, _ w: Int, _ h: Int) -> Data? {
+        guard let cg = img.cgImage else { return nil }
+        var rgba = [UInt8](repeating: 255, count: w * h * 4)
+        let ok: Bool = rgba.withUnsafeMutableBytes { buf in
+            guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard ok else { return nil }
+        var rgb = [UInt8](repeating: 0, count: w * h * 3)
+        var a: UInt32 = 1, b: UInt32 = 0
+        rgb.withUnsafeMutableBufferPointer { out in
+            rgba.withUnsafeBufferPointer { src in
+                var j = 0
+                for i in stride(from: 0, to: w * h * 4, by: 4) {
+                    out[j] = src[i]; out[j + 1] = src[i + 1]; out[j + 2] = src[i + 2]
+                    j += 3
+                }
+            }
+            // Adler-32 of the uncompressed bytes (zlib trailer), in blocks to avoid overflow
+            var i = 0
+            let n = out.count
+            while i < n {
+                let end = min(i + 5552, n)
+                while i < end { a += UInt32(out[i]); b += a; i += 1 }
+                a %= 65521; b %= 65521
+            }
+        }
+        guard let raw = try? (Data(rgb) as NSData).compressed(using: .zlib) as Data else { return nil }
+        // Apple's .zlib is raw deflate: add the zlib header and checksum PDF readers expect.
+        var z = Data([0x78, 0x9C])
+        z.append(raw)
+        let adler = (b << 16) | a
+        z.append(contentsOf: [UInt8((adler >> 24) & 0xFF), UInt8((adler >> 16) & 0xFF), UInt8((adler >> 8) & 0xFF), UInt8(adler & 0xFF)])
+        return z
+    }
+
+    static func page(jpeg: Data, filter: String, imgW: Int, imgH: Int, pageW: CGFloat, pageH: CGFloat) -> Data {
         var out = Data()
         var offsets = [Int](repeating: 0, count: 6)
         func add(_ s: String) { out.append(s.data(using: .isoLatin1)!) }
@@ -643,7 +690,7 @@ enum JpegPdf {
         offsets[3] = out.count
         add("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 \(pw) \(ph)] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n")
         offsets[4] = out.count
-        add("4 0 obj\n<< /Type /XObject /Subtype /Image /Width \(imgW) /Height \(imgH) /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length \(jpeg.count) >>\nstream\n")
+        add("4 0 obj\n<< /Type /XObject /Subtype /Image /Width \(imgW) /Height \(imgH) /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /\(filter) /Length \(jpeg.count) >>\nstream\n")
         out.append(jpeg)
         add("\nendstream\nendobj\n")
         let content = "q \(pw) 0 0 \(ph) 0 0 cm /Im0 Do Q\n"

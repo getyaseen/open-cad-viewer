@@ -46,7 +46,7 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         core.onStatus = { [weak self] s in self?.statusLabel.text = s }
         core.onEdited = { [weak self] in self?.updateTitle() }
         core.onAskText = { [weak self] title, cb in
-            let numeric = title.hasPrefix("Rotate") || title.hasPrefix("Scale")
+            let numeric = title.hasPrefix("Rotate") || title.hasPrefix("Scale") || title.hasPrefix("Offset")
             self?.askText(title: title, button: (numeric || title.hasPrefix("Arrow")) ? "OK" : "Add", numeric: numeric) { cb($0) }
         }
         let defaults = UserDefaults.standard
@@ -185,29 +185,39 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         func t(_ l: String, _ id: Int32) -> Tool { Tool(label: l, id: id) { [weak self] in self?.selectTool(id) } }
         func a(_ l: String, _ f: @escaping () -> Void) -> Tool { Tool(label: l, id: nil, action: f) }
         cats = [
-            Cat(label: "Annotation", icon: "text.bubble", tools: [t("Pen", 5), t("Note", 6), t("Text", 9), t("Rectangle", 17),
-                                                                   t("Cloud", 18), t("Arrow", 19),
+            Cat(label: "Annotation", icon: "text.bubble", tools: [t("Sketch", 5), t("Note", 6), t("Text", 9), t("Arrow", 19),
+                                                                   t("Revcloud", 18), t("Rectangle", 17),
                                                                    a("Colour") { [weak self] in self?.pickColor(title: "Markup colour") { self?.core.markupColor = $0 } }]),
-            Cat(label: "Draw", icon: "pencil", tools: [t("Line", 7), t("Circle", 8), t("Dimension", 20)]),
-            Cat(label: "Edit", icon: "cursorarrow", tools: [t("Pan", 0), t("Select", 1), t("Move", 10), t("Copy", 11),
-                                                              t("Rotate", 15), t("Scale", 16),
-                                                              a("Colour") { [weak self] in self?.pickColor(title: "Colour of selected objects") { self?.core.setSelectionColor(aci: $0) } },
+            Cat(label: "Draw", icon: "pencil", tools: [t("Polyline", 21), t("Line", 7), t("Text", 9), t("Circle", 8), t("Arc", 22),
+                                                        t("Rectangle", 17), t("Ellipse", 23), t("Sketch", 5), t("Leader", 19), t("Revcloud", 18)]),
+            Cat(label: "Edit", icon: "square.and.pencil", tools: [t("Pan", 0), t("Select", 1), t("Move", 10), t("Copy", 11),
+                                                              t("Rotate", 15), t("Scale", 16), t("Offset", 29),
                                                               a("Delete") { [weak self] in self?.core.deleteSelection() }]),
-            Cat(label: "Measure", icon: "ruler", tools: [t("Distance", 2), t("Area", 3), t("Angle", 12), t("Radius", 13),
-                                                          t("Length", 14), t("X,Y", 4),
-                                                          a("Results") { [weak self] in self?.showRecords() },
+            Cat(label: "Layer", icon: "square.3.stack.3d", tools: [
+                a("Layer List") { [weak self] in self?.showLayers() },
+                a("New layer") { [weak self] in self?.newLayer() },
+                t("Layer Off", 30), t("Off Other layers", 31),
+                a("Layer Previous") { [weak self] in self?.core.layerPrevious() },
+                a("All Layers On") { [weak self] in self?.core.allLayersOn() },
+                t("Make Current", 32)]),
+            Cat(label: "Measure", icon: "ruler", tools: [t("Distance", 2), t("Continuous", 24), t("Area", 3), t("ID Point", 4),
+                                                          t("Arc Length", 13), t("Entity", 14), t("Angle", 12),
+                                                          a("Result") { [weak self] in self?.showRecords() },
                                                           a("Clear") { [weak self] in self?.core.clearMarks() },
-                                                          a("Units") { [weak self] in self?.showUnits() }]),
-            Cat(label: "Layer", icon: "square.3.stack.3d", tools: []),
-            Cat(label: "Layout", icon: "doc.richtext", tools: []),
-            Cat(label: "Tools", icon: "slider.horizontal.3", tools: [
-                a("Find text") { [weak self] in self?.findText() },
+                                                          a("Precision") { [weak self] in self?.showUnits() }]),
+            Cat(label: "Dimension", icon: "arrow.left.and.right.square", tools: [t("Aligned", 20), t("Linear", 25), t("Angular", 28),
+                                                                                  t("Radius", 26), t("Diameter", 27)]),
+            Cat(label: "Color", icon: "paintpalette", tools: []),
+            Cat(label: "Tool", icon: "wrench.and.screwdriver", tools: [
+                a("Find") { [weak self] in self?.findText() },
                 a("Share image") { [weak self] in self?.shareImage() },
                 a("Share PDF") { [weak self] in self?.sharePDF() },
                 a("Background") { [weak self] in self?.toggleBackground() },
                 a("Recent") { [weak self] in self?.showRecentList() },
+                a("Close drawing") { [weak self] in self?.closeDrawing() },
                 a("About") { [weak self] in self?.showAbout() },
             ]),
+            Cat(label: "Layout", icon: "doc.richtext", tools: []),
         ]
         for (i, c) in cats.enumerated() {
             var cfg = UIButton.Configuration.plain()
@@ -242,8 +252,12 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
     private func onCategory(_ i: Int) {
         guard needDoc() else { return }
         switch cats[i].label {
-        case "Layer": showLayers(); return
         case "Layout": showLayouts(); return
+        case "Color":
+            pickColor(title: core.selectionCount > 0 ? "Colour of the selected objects (and new ones)" : "Colour of new objects") { [weak self] in
+                self?.core.setCurrentColor(aci: $0)
+            }
+            return
         default: break
         }
         openCat = openCat == i ? -1 : i
@@ -771,12 +785,12 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
     private var pdfOrient = 0 // 0 auto, 1 portrait, 2 landscape
     private var pdfMono = false
     private var pdfWhole = true
-    private var pdfSmall = true
+    private var pdfQuality = 0 // 0 high (sharp text), 1 small, 2 vector
 
     private func sharePDF() {
         guard needDoc() else { return }
         let orient = ["Automatic", "Portrait", "Landscape"]
-        let msg = "Paper \(paperSizes[pdfPaper].0) • \(orient[pdfOrient]) • \(pdfMono ? "Black and white" : "Colour") • \(pdfWhole ? "Whole drawing" : "What is on screen") • \(pdfSmall ? "Small file" : "Sharp vector")"
+        let msg = "Paper \(paperSizes[pdfPaper].0) • \(orient[pdfOrient]) • \(pdfMono ? "Black and white" : "Colour") • \(pdfWhole ? "Whole drawing" : "What is on screen") • \(["High quality", "Small file", "Vector"][pdfQuality])"
         let a = UIAlertController(title: "Export PDF", message: msg, preferredStyle: .actionSheet)
         a.addAction(UIAlertAction(title: "Share PDF", style: .default) { [weak self] _ in self?.writePDF() })
         a.addAction(UIAlertAction(title: "Paper size…", style: .default) { [weak self] _ in
@@ -792,8 +806,9 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         a.addAction(UIAlertAction(title: pdfWhole ? "Print what is on screen" : "Print the whole drawing", style: .default) { [weak self] _ in
             self?.pdfWhole.toggle(); self?.sharePDF()
         })
-        a.addAction(UIAlertAction(title: pdfSmall ? "Sharp vector PDF (larger file)" : "Small PDF (compressed picture)", style: .default) { [weak self] _ in
-            self?.pdfSmall.toggle(); self?.sharePDF()
+        a.addAction(UIAlertAction(title: "Quality…", style: .default) { [weak self] _ in
+            self?.choose(title: "Quality", options: ["High: sharp text (300 dpi, a few MB)", "Small file (200 dpi, compressed)",
+                                                     "Vector lines (zoomable, can be large)"]) { self?.pdfQuality = $0; self?.sharePDF() }
         })
         a.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         anchor(a)
@@ -805,7 +820,7 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(base + ".pdf")
         let land: Bool? = pdfOrient == 0 ? nil : pdfOrient == 2
         do {
-            try canvas.exportPDF(to: url, paper: paperSizes[pdfPaper].1, landscape: land, mono: pdfMono, whole: pdfWhole, compressed: pdfSmall)
+            try canvas.exportPDF(to: url, paper: paperSizes[pdfPaper].1, landscape: land, mono: pdfMono, whole: pdfWhole, quality: pdfQuality)
             if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int {
                 statusLabel.text = "PDF ready: \(size / 1024) KB"
             }
@@ -831,6 +846,38 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
 
     private let colorChoices: [(String, Int32)] = [("Red", 1), ("Yellow", 2), ("Green", 3), ("Cyan", 4), ("Blue", 5), ("Magenta", 6),
                                                    ("White / black", 7), ("Grey", 8), ("Orange", 30), ("ByLayer", 256)]
+
+    /// Quit the drawing: back to the start screen (asks first when there are unsaved changes).
+    private func closeDrawing() {
+        guard core.doc != nil else { return }
+        let close = { [weak self] in
+            guard let self = self else { return }
+            self.core.closeDocument()
+            self.openCat = -1
+            self.home.isHidden = false
+            self.topBarBox.isHidden = true
+            self.navigationItem.prompt = nil
+            self.updateTitle()
+            self.statusLabel.text = "Open a DWG or DXF drawing"
+            self.refreshRecent()
+            self.refreshBars()
+        }
+        if core.modified {
+            let a = UIAlertController(title: "Close drawing?", message: "Your changes are not saved.", preferredStyle: .alert)
+            a.addAction(UIAlertAction(title: "Close without saving", style: .destructive) { _ in close() })
+            a.addAction(UIAlertAction(title: "Save first", style: .default) { [weak self] _ in self?.saveDXF() })
+            a.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            present(a, animated: true)
+        } else { close() }
+    }
+
+    private func newLayer() {
+        askText(title: "New layer name", button: "Next") { [weak self] name in
+            let n = name.trimmingCharacters(in: .whitespaces)
+            guard !n.isEmpty else { return }
+            self?.pickColor(title: "Colour of layer \"\(n)\"") { aci in self?.core.newLayer(name: n, aci: aci == 256 ? 7 : aci) }
+        }
+    }
 
     private func pickColor(title: String, _ done: @escaping (Int32) -> Void) {
         guard needDoc() else { return }
