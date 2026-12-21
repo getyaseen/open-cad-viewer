@@ -58,7 +58,30 @@ class PrimBuilder(private val doc: CadDocument) {
     }
 
     /** Object Coordinate System: for 2D work only the mirrored case (extrusion 0,0,-1) matters. */
-    private fun ocs(m: Mat2, s: Sub): Mat2 = if (s.d(230, 1.0) < 0) m * Mat2.s(-1.0, 1.0) else m
+    /**
+     * Object Coordinate System (AutoCAD's arbitrary axis algorithm), seen from above: an object drawn in a plane
+     * that is tilted or stands upright (extrusion 210/220/230 not 0,0,1) is projected onto the plan, as AutoCAD
+     * and DWG FastView show it. An upright block (an elevation drawn inside a 3D model) collapses to its edge
+     * instead of lying flat on the plan.
+     */
+    private fun ocs(m: Mat2, s: Sub): Mat2 {
+        var nx = s.d(210, 0.0); var ny = s.d(220, 0.0); var nz = s.d(230, 1.0)
+        val len = sqrt(nx * nx + ny * ny + nz * nz)
+        if (len < 1e-12) return m
+        nx /= len; ny /= len; nz /= len
+        if (abs(nx) < 1e-12 && abs(ny) < 1e-12) return if (nz < 0) m * Mat2.s(-1.0, 1.0) else m
+        // Ax = (|Nx| < 1/64 and |Ny| < 1/64 ? Wy : Wz) x N, normalised; Ay = N x Ax
+        var ax: Double; var ay: Double; var az: Double
+        if (abs(nx) < 1.0 / 64 && abs(ny) < 1.0 / 64) { ax = nz; ay = 0.0; az = -nx } // (0,1,0) x N
+        else { ax = -ny; ay = nx; az = 0.0 } // (0,0,1) x N
+        val al = sqrt(ax * ax + ay * ay + az * az)
+        ax /= al; ay /= al; az /= al
+        val bx = ny * az - nz * ay
+        val by = nz * ax - nx * az
+        // elevation: LWPOLYLINE keeps it in 38, the others as the Z of their first point
+        val z = if (s.type == "LWPOLYLINE") s.d(38, 0.0) else s.d(30, 0.0)
+        return m * Mat2(ax, ay, bx, by, z * nx, z * ny)
+    }
 
     private fun line(layer: Layer, color: Int, f: FloatList, snaps: FloatArray) {
         if (f.n < 4) return
@@ -408,9 +431,12 @@ class PrimBuilder(private val doc: CadDocument) {
         val t0 = s.d(41, 0.0)
         var t1 = s.d(42, 2 * PI)
         while (t1 <= t0) t1 += 2 * PI
-        val flip = s.d(230, 1.0) < 0
-        val nx = if (flip) my else -my
-        val ny = if (flip) -mx else mx
+        // minor axis = extrusion x major axis (works for any extrusion, seen from above)
+        val ex = s.d(210, 0.0); val ey = s.d(220, 0.0); val ez = s.d(230, 1.0)
+        val el = sqrt(ex * ex + ey * ey + ez * ez).let { if (it < 1e-12) 1.0 else it }
+        val mz = s.d(31, 0.0)
+        val nx = (ey * mz - ez * my) / el
+        val ny = (ez * mx - ex * mz) / el
         val n = max(8, ((t1 - t0) / (2 * PI) * 96).toInt())
         val f = FloatList(n * 2 + 2)
         for (k in 0..n) {
