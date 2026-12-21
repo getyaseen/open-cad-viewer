@@ -79,6 +79,8 @@ class Batch {
      * hides what is under it as in AutoCAD. Platforms draw each part with [drawBatch] in turn.
      */
     internal val parts = ArrayList<Batch>()
+    internal val segIndex: SegIndex by lazy { SegIndex(this) }
+    internal val pointIndex: PointIndex by lazy { PointIndex(this) }
     fun partCount(): Int = parts.size
     fun partAt(i: Int): Batch = parts[i]
     val fills = ArrayList<FillItem>()
@@ -147,7 +149,11 @@ class CadCore(private val dp: Float) {
     fun recordList(): List<String> = records.map { it.text }
     fun clearRecords() { records.clear() }
     /** Removes the measurements shown on the drawing. */
-    fun clearMarks() { marks.clear(); pts.clear(); redraw(); status("Measurements cleared") }
+    fun clearMarks() {
+        marks.clear(); pts.clear()
+        undoStack.removeAll { it.mark != null }; redoStack.removeAll { it.mark != null }
+        redraw(); status("Measurements cleared")
+    }
     val markCount: Int get() = marks.size
 
     var doc: CadDocument? = null
@@ -168,7 +174,9 @@ class CadCore(private val dp: Float) {
     var tool = PAN
         private set
     private val selection = LinkedHashSet<Entity>()
-    private val undoStack = ArrayList<ArrayList<Entity>>()
+    /** One undoable step: a drawing edit (the objects before it) or a measurement added. */
+    private class Step(val entities: ArrayList<Entity>?, val mark: Mark?)
+    private val undoStack = ArrayList<Step>()
     private val pts = ArrayList<DoubleArray>()
     private var stroke: FloatList? = null
     private var loupe: FloatArray? = null
@@ -595,6 +603,9 @@ class CadCore(private val dp: Float) {
         marks.add(m)
         if (marks.size > 100) marks.removeAt(0)
         records.add(r)
+        redoStack.clear()
+        undoStack.add(Step(null, m))
+        trimUndo()
         if (records.size > 500) records.removeAt(0)
     }
 
@@ -617,11 +628,13 @@ class CadCore(private val dp: Float) {
                     val len = lenText(hypot(dx, dy))
                     return Eval("Distance $len   ΔX ${lenText(abs(dx))}   ΔY ${lenText(abs(dy))}   Angle $ang", f3(hypot(dx, dy) * convFactor().first), mx, my)
                 }
-                // In a layout DWG FastView measures on the sheet; the real (model) size through the viewport is shown too.
+                // In a layout, points inside a viewport are measured in drawing units (model size); the sheet size is shown too.
                 val sheet = f3(hypot(dx, dy))
-                val vp = measureVp(q)
-                val real = vp?.let { "   = ${lenText(hypot(dx, dy) / it.k)} real size (viewport 1:${trimmed(1 / it.k, 2)})" } ?: ""
-                return Eval("Distance $sheet   ΔX ${f3(abs(dx))}   ΔY ${f3(abs(dy))}   Angle $ang$real", sheet, mx, my)
+                val vp = measureVp(q) ?: return Eval("Distance $sheet (sheet)   ΔX ${f3(abs(dx))}   ΔY ${f3(abs(dy))}   Angle $ang", sheet, mx, my)
+                val k = vp.k
+                val f = convFactor().first
+                return Eval("Distance ${lenText(hypot(dx, dy) / k)}   ΔX ${lenText(abs(dx) / k)}   ΔY ${lenText(abs(dy) / k)}   Angle $ang   (sheet $sheet, viewport 1:${trimmed(1 / k, 2)})",
+                    f3(hypot(dx, dy) / k * f), mx, my)
             }
             AREA -> {
                 if (q.size < 3) return null
@@ -634,9 +647,10 @@ class CadCore(private val dp: Float) {
                 }
                 a = abs(a) / 2
                 if (!inLayout) return Eval("Area ${areaText(a)}   Perimeter ${lenText(per)}", areaText(a).substringBefore("  ("), cx / q.size, cy / q.size)
-                val vp = measureVp(q)
-                val real = vp?.let { "   = ${areaText(a / (it.k * it.k))} real size" } ?: ""
-                return Eval("Area ${f3(a)}   Perimeter ${f3(per)}$real", f3(a), cx / q.size, cy / q.size)
+                val vp = measureVp(q) ?: return Eval("Area ${f3(a)} (sheet)   Perimeter ${f3(per)}", f3(a), cx / q.size, cy / q.size)
+                val k = vp.k
+                return Eval("Area ${areaText(a / (k * k))}   Perimeter ${lenText(per / k)}   (sheet ${f3(a)})",
+                    areaText(a / (k * k)).substringBefore("  ("), cx / q.size, cy / q.size)
             }
             ANGLE -> {
                 if (q.size < 3) return null
@@ -903,43 +917,47 @@ class CadCore(private val dp: Float) {
     private fun snap(x: Float, y: Float): DoubleArray {
         lastSnapKind = 0
         val b = batch ?: return localOf(x, y)
-        val tol = 22 * dp
-        var best = tol * tol
-        var bi = -1
-        val a = b.snaps.a
-        var k = 0
-        while (k + 1 < b.snaps.n) {
-            val dx = a[k] * scale + tx - x
-            val dy = -a[k + 1] * scale + ty - y
-            val d2 = dx * dx + dy * dy
-            if (d2 < best) { best = d2; bi = k }
-            k += 2
-        }
-        var hitD: DoubleArray? = if (bi >= 0) doubleArrayOf(a[bi].toDouble(), a[bi + 1].toDouble()) else null
-        val va = b.vpSnaps.a
-        k = 0
-        while (k + 1 < b.vpSnaps.n) {
-            val dx = (va[k] * scale + tx - x).toFloat()
-            val dy = (-va[k + 1] * scale + ty - y).toFloat()
-            val d2 = dx * dx + dy * dy
-            if (d2 < best) { best = d2; hitD = doubleArrayOf(va[k], va[k + 1]) }
-            k += 2
-        }
-        if (hitD != null) { lastSnapKind = 1; return hitD }
-        // nearest point on a visible line
         val p = localOf(x, y)
+        val tolPx = 22 * dp
+        val tol = (tolPx / scale)
+        var best = tolPx * tolPx
+        var hitD: DoubleArray? = null
+        // ends, corners, centres, midpoints (only those near the finger, through the grid)
+        val pi = b.pointIndex
+        val px0 = p[0].toFloat(); val py0 = p[1].toFloat()
+        pi.grid?.let { g ->
+            val a = b.snaps.a
+            g.query(px0 - tol, py0 - tol, px0 + tol, py0 + tol) { i ->
+                val dx = a[2 * i] * scale + tx - x
+                val dy = -a[2 * i + 1] * scale + ty - y
+                val d2 = dx * dx + dy * dy
+                if (d2 < best) { best = d2; hitD = doubleArrayOf(a[2 * i].toDouble(), a[2 * i + 1].toDouble()) }
+            }
+        }
+        pi.vpGrid?.let { g ->
+            val va = b.vpSnaps.a
+            g.query(px0 - tol, py0 - tol, px0 + tol, py0 + tol) { i ->
+                val dx = (va[2 * i] * scale + tx - x).toFloat()
+                val dy = (-va[2 * i + 1] * scale + ty - y).toFloat()
+                val d2 = dx * dx + dy * dy
+                if (d2 < best) { best = d2; hitD = doubleArrayOf(va[2 * i], va[2 * i + 1]) }
+            }
+        }
+        hitD?.let { lastSnapKind = 1; return it }
+        // nearest point on a visible line
         val lineTol = (12 * dp / scale).toDouble()
         var bestD = lineTol
         var hit: DoubleArray? = null
-        fun scan(arr: FloatArray, n: Int, k2: Float, ox: Double, oy: Double) {
-            // arr holds segment pairs in batch coordinates; batch -> local = arr * k2 + (ox, oy)
-            var i = 0
-            while (i + 3 < n) {
-                val ax = arr[i] * k2 + ox; val ay = arr[i + 1] * k2 + oy
-                val bx = arr[i + 2] * k2 + ox; val by = arr[i + 3] * k2 + oy
-                i += 4
-                if (p[0] < minOf(ax, bx) - bestD || p[0] > maxOf(ax, bx) + bestD || p[1] < minOf(ay, by) - bestD || p[1] > maxOf(ay, by) + bestD) continue
-                val vx = bx - ax; val vy = by - ay
+        fun scan(si: SegIndex, k2: Double, ox: Double, oy: Double) {
+            val g = si.grid ?: return
+            // query in batch coordinates: batch -> local = arr * k2 + (ox, oy)
+            val bx = ((p[0] - ox) / k2).toFloat(); val by = ((p[1] - oy) / k2).toFloat()
+            val r = (lineTol / k2).toFloat()
+            g.query(bx - r, by - r, bx + r, by + r) { id ->
+                val arr = si.arrays[si.arrayOf[id]]; val o = si.offsetOf[id]
+                val ax = arr[o] * k2 + ox; val ay = arr[o + 1] * k2 + oy
+                val ex = arr[o + 2] * k2 + ox; val ey = arr[o + 3] * k2 + oy
+                val vx = ex - ax; val vy = ey - ay
                 val l2 = vx * vx + vy * vy
                 val t = if (l2 == 0.0) 0.0 else (((p[0] - ax) * vx + (p[1] - ay) * vy) / l2).coerceIn(0.0, 1.0)
                 val qx = ax + t * vx; val qy = ay + t * vy
@@ -947,7 +965,7 @@ class CadCore(private val dp: Float) {
                 if (dd < bestD) { bestD = dd; hit = doubleArrayOf(qx, qy) }
             }
         }
-        for (part in b.parts) for (fl in part.segMap.values) scan(fl.a, fl.n, 1f, 0.0, 0.0)
+        scan(b.segIndex, 1.0, 0.0, 0.0)
         val d = doc
         val l = layoutCur
         if (d != null && l != null) {
@@ -957,7 +975,7 @@ class CadCore(private val dp: Float) {
                 if (vb != null) {
                     val px = vp.cx - vp.k * (vp.mx - d.originX)
                     val py = vp.cy - vp.k * (vp.my - d.originY)
-                    for (part in vb.parts) for (fl in part.segMap.values) scan(fl.a, fl.n, vp.k.toFloat(), px, py)
+                    scan(vb.segIndex, vp.k, px, py)
                 }
             }
         }
@@ -1100,7 +1118,7 @@ class CadCore(private val dp: Float) {
         return doubleArrayOf(c[0], c[1], r, abs(sweep), if (closed) 1.0 else 0.0)
     }
 
-    private val redoStack = ArrayList<ArrayList<Entity>>()
+    private val redoStack = ArrayList<Step>()
 
     /** In a layout, points inside one viewport are measured in model units (like AutoCAD and DWG FastView). */
     private fun measureVp(list: List<DoubleArray>): Viewport? {
@@ -1114,8 +1132,18 @@ class CadCore(private val dp: Float) {
     private fun pushUndo() {
         val d = doc ?: return
         redoStack.clear()
-        undoStack.add(ArrayList(d.entities))
-        if (undoStack.size > 20) undoStack.removeAt(0)
+        undoStack.add(Step(ArrayList(d.entities), null))
+        trimUndo()
+    }
+
+    /** Keeps at most 30 drawing snapshots (memory) and 200 steps in all. */
+    private fun trimUndo() {
+        while (undoStack.size > 200) undoStack.removeAt(0)
+        var snaps = undoStack.count { it.entities != null }
+        while (snaps > 30) {
+            val i = undoStack.indexOfFirst { it.entities != null }
+            undoStack.removeAt(i); snaps--
+        }
     }
 
     private fun edited() {
@@ -1132,12 +1160,29 @@ class CadCore(private val dp: Float) {
         edited()
     }
 
+    /**
+     * Undo, like DWG FastView: first a point you are still placing, then the last measurement or edit, in the
+     * order they were made.
+     */
     fun undo() {
         val d = doc ?: return
+        if (pts.isNotEmpty()) {
+            pts.removeAt(pts.size - 1)
+            status(if (pts.isEmpty()) "Point removed" else "Last point removed")
+            redraw(); return
+        }
         if (undoStack.isEmpty()) { status("Nothing to undo"); return }
-        redoStack.add(ArrayList(d.entities))
-        d.entities = undoStack.removeAt(undoStack.size - 1)
-        selection.clear(); pts.clear()
+        val st = undoStack.removeAt(undoStack.size - 1)
+        val m = st.mark
+        if (m != null) {
+            marks.remove(m); m.rec?.let { records.remove(it) }
+            redoStack.add(st)
+            status("Measurement removed")
+            redraw(); return
+        }
+        redoStack.add(Step(ArrayList(d.entities), null))
+        d.entities = st.entities!!
+        selection.clear()
         edited()
         status("Undone")
     }
@@ -1145,8 +1190,16 @@ class CadCore(private val dp: Float) {
     fun redo() {
         val d = doc ?: return
         if (redoStack.isEmpty()) { status("Nothing to redo"); return }
-        undoStack.add(ArrayList(d.entities))
-        d.entities = redoStack.removeAt(redoStack.size - 1)
+        val st = redoStack.removeAt(redoStack.size - 1)
+        val m = st.mark
+        if (m != null) {
+            marks.add(m); m.rec?.let { records.add(it) }
+            undoStack.add(st)
+            status("Measurement back")
+            redraw(); return
+        }
+        undoStack.add(Step(ArrayList(d.entities), null))
+        d.entities = st.entities!!
         selection.clear(); pts.clear()
         edited()
         status("Redone")

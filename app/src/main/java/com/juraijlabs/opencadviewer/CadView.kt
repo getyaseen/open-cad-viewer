@@ -213,8 +213,43 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
         }
     }
 
+    // The drawing is kept as a picture and only redrawn when the view or the drawing changes. While panning and
+    // zooming the picture is just moved and scaled; measurements and the cursor are drawn on top each frame.
+    private var picture: Bitmap? = null
+    private var picScale = 0f
+    private var picTx = 0f
+    private var picTy = 0f
+    private var picVersion = -1
+    private var picDark = true
+    private var interacting = false
+    private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+
     override fun onDraw(canvas: Canvas) {
-        core.render(AndroidPainter(canvas), width, height)
+        val w = width; val h = height
+        if (w <= 0 || h <= 0) return
+        val pic = picture
+        val fresh = pic != null && pic.width == w && pic.height == h && picVersion == core.version && picDark == core.dark
+        if (interacting && fresh) {
+            canvas.drawColor(if (core.dark) 0xFF121212.toInt() else 0xFFFFFFFF.toInt())
+            val k = core.scale / picScale
+            canvas.save()
+            canvas.translate(core.tx - picTx * k, core.ty - picTy * k)
+            canvas.scale(k, k)
+            canvas.drawBitmap(pic!!, 0f, 0f, bmpPaint)
+            canvas.restore()
+        } else {
+            if (!fresh || picScale != core.scale || picTx != core.tx || picTy != core.ty) {
+                val bmp = if (pic != null && pic.width == w && pic.height == h) pic else {
+                    pic?.recycle(); Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                }
+                core.renderView(AndroidPainter(Canvas(bmp)), core.scale, core.tx, core.ty, core.dark, w, h)
+                picture = bmp
+                picScale = core.scale; picTx = core.tx; picTy = core.ty
+                picVersion = core.version; picDark = core.dark
+            }
+            canvas.drawBitmap(picture!!, 0f, 0f, null)
+        }
+        core.renderOverlays(AndroidPainter(canvas))
     }
 
     // ---------------------------------------------------------------- gestures
@@ -228,6 +263,7 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
             return true
         }
         override fun onScale(detector: ScaleGestureDetector): Boolean {
+            interacting = true
             core.zoomAt(detector.focusX, detector.focusY, detector.scaleFactor)
             core.panBy(detector.focusX - lx, detector.focusY - ly)
             lx = detector.focusX; ly = detector.focusY
@@ -238,6 +274,7 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean = true
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
+            interacting = true
             core.panBy(-distanceX, -distanceY)
             return true
         }
@@ -320,6 +357,11 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
     }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
+        // When the last finger lifts, the moved picture is redrawn sharp.
+        if ((ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) && interacting) {
+            interacting = false
+            invalidate()
+        }
         if (handleGrab(ev)) return true
         if (core.loupeActive) {
             gestures.onTouchEvent(ev)

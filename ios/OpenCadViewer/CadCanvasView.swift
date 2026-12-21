@@ -212,8 +212,21 @@ final class CGPainter: NSObject, Painter {
     }
 }
 
+/// Transparent view on top of the drawing: measurements, selection, cursor and magnifier, redrawn on every move.
+final class OverlayView: UIView {
+    weak var owner: CadCanvasView?
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        owner?.drawOverlay(ctx)
+    }
+}
+
 /// The drawing area: renders through the shared engine and turns touches into its actions.
+/// The drawing itself is a picture in its own layer, moved by the GPU while panning and zooming;
+/// only the light overlay is redrawn on each finger move, so gestures stay smooth on big drawings.
 final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
+    private let drawingLayer = CALayer()
+    private let overlay = OverlayView()
     let core: CadCore
 
     private var caches: [(Batch, BatchCache)] = []
@@ -253,19 +266,31 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
         super.init(frame: .zero)
         backgroundColor = UIColor(red: 0.07, green: 0.07, blue: 0.07, alpha: 1)
         isMultipleTouchEnabled = true
-        contentMode = .redraw
         for g in [singleTap, doubleTap, pinch, pan, longPress] as [UIGestureRecognizer] {
             g.delegate = self
             addGestureRecognizer(g)
         }
-        core.onRedraw = { [weak self] in self?.setNeedsDisplay() }
+        drawingLayer.contentsGravity = .resize
+        layer.addSublayer(drawingLayer)
+        overlay.owner = self
+        overlay.isOpaque = false
+        overlay.backgroundColor = .clear
+        overlay.isUserInteractionEnabled = false
+        overlay.contentMode = .redraw
+        addSubview(overlay)
+        core.onRedraw = { [weak self] in self?.refresh() }
     }
+
+    /// Everything that used to redraw the view now refreshes the drawing layer and the overlay.
+    override func setNeedsDisplay() { refresh() }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        overlay.frame = bounds
         core.setSize(w: Int32(bounds.width), h: Int32(bounds.height))
+        refresh()
     }
 
     func toolChanged() {
@@ -285,33 +310,43 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
 
     private var pixel: CGFloat { 1 / max(UIScreen.main.scale, 1) }
 
-    override func draw(_ rect: CGRect) {
-        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+    func refresh() {
         let w = bounds.width, h = bounds.height
-        if interacting, let snap = snapshot, let st = snapState, st.version == core.version, st.dark == core.dark {
-            ctx.setFillColor(core.dark ? UIColor(white: 0.07, alpha: 1).cgColor : UIColor.white.cgColor)
-            ctx.fill(bounds)
+        guard w > 0, h > 0 else { return }
+        backgroundColor = core.dark ? UIColor(white: 0.07, alpha: 1) : .white
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if interacting, let st = snapState, snapshot != nil, st.version == core.version, st.dark == core.dark {
+            // Pan / zoom: move and scale the last picture on the GPU; it is redrawn sharp when the gesture ends.
             let k = CGFloat(core.scale / st.scale)
             let ox = CGFloat(core.tx) - CGFloat(st.tx) * k
             let oy = CGFloat(core.ty) - CGFloat(st.ty) * k
-            snap.draw(in: CGRect(x: ox, y: oy, width: st.w * k, height: st.h * k))
-            return
-        }
-        let current = SnapState(scale: core.scale, tx: core.tx, ty: core.ty, version: core.version, dark: core.dark, w: w, h: h)
-        if snapshot == nil || snapState != current {
-            let format = UIGraphicsImageRendererFormat.default()
-            format.opaque = true
-            let img = UIGraphicsImageRenderer(size: CGSize(width: max(w, 1), height: max(h, 1)), format: format).image { r in
-                let p = CGPainter(ctx: r.cgContext, canvas: self, pixel: pixel)
-                core.renderView(p: p, s: core.scale, tx: core.tx, ty: core.ty, dark: core.dark, w: Int32(w), h: Int32(h))
+            drawingLayer.frame = CGRect(x: ox, y: oy, width: st.w * k, height: st.h * k)
+        } else {
+            let current = SnapState(scale: core.scale, tx: core.tx, ty: core.ty, version: core.version, dark: core.dark, w: w, h: h)
+            if snapshot == nil || snapState != current {
+                let format = UIGraphicsImageRendererFormat.default()
+                format.opaque = true
+                let img = UIGraphicsImageRenderer(size: CGSize(width: w, height: h), format: format).image { r in
+                    let p = CGPainter(ctx: r.cgContext, canvas: self, pixel: pixel)
+                    core.renderView(p: p, s: core.scale, tx: core.tx, ty: core.ty, dark: core.dark, w: Int32(w), h: Int32(h))
+                }
+                snapshot = img
+                snapState = current
+                drawingLayer.contents = img.cgImage
+                drawingLayer.contentsScale = img.scale
             }
-            snapshot = img
-            snapState = current
+            drawingLayer.frame = bounds
         }
-        snapshot?.draw(in: bounds)
+        CATransaction.commit()
+        overlay.setNeedsDisplay()
+    }
+
+    func drawOverlay(_ ctx: CGContext) {
         let p = CGPainter(ctx: ctx, canvas: self, pixel: pixel)
         core.renderOverlays(p: p)
-        if core.loupeActive || core.cursorActive, let lp = loupePoint { drawLoupe(ctx, at: lp) }
+        // The drag cursor sits above the finger, so it needs no magnifier (as in DWG FastView).
+        if core.loupeActive && !core.cursorActive, let lp = loupePoint { drawLoupe(ctx, at: lp) }
     }
 
     /// Magnifier: a zoomed circle above the finger with a crosshair at the exact spot.
@@ -320,15 +355,19 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
         var c = CGPoint(x: f.x, y: f.y - 120)
         if c.y - r < 4 { c.y = f.y + 120 }
         c.x = min(max(c.x, r + 4), bounds.width - r - 4)
-        let local = core.localOf(x: Float(f.x), y: Float(f.y))
-        let s3 = core.scale * 3
-        let tx3 = Float(c.x) - Float(local.get(index: 0)) * s3
-        let ty3 = Float(c.y) + Float(local.get(index: 1)) * s3
         ctx.saveGState()
         ctx.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
         ctx.clip()
-        let p = CGPainter(ctx: ctx, canvas: self, pixel: pixel)
-        core.renderView(p: p, s: s3, tx: tx3, ty: ty3, dark: core.dark, w: Int32(bounds.width), h: Int32(bounds.height))
+        // Magnify the picture already on screen (instant) instead of drawing the whole drawing again.
+        ctx.setFillColor(core.dark ? UIColor(white: 0.07, alpha: 1).cgColor : UIColor.white.cgColor)
+        ctx.fill(CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+        if let snap = snapshot {
+            ctx.saveGState()
+            ctx.translateBy(x: c.x - f.x * 3, y: c.y - f.y * 3)
+            ctx.scaleBy(x: 3, y: 3)
+            snap.draw(in: bounds)
+            ctx.restoreGState()
+        }
         ctx.setStrokeColor(UIColor(red: 0, green: 0.9, blue: 0.46, alpha: 1).cgColor)
         ctx.setLineWidth(1.5)
         ctx.move(to: CGPoint(x: c.x - 18, y: c.y)); ctx.addLine(to: CGPoint(x: c.x + 18, y: c.y))
@@ -458,7 +497,6 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
             switch g.state {
             case .began, .changed:
                 core.cursorMove(x: Float(p.x), y: Float(p.y))
-                if let c = core.cursorAt() { loupePoint = CGPoint(x: CGFloat(c.get(index: 0)), y: CGFloat(c.get(index: 1))) }
             case .ended:
                 loupePoint = nil
                 core.cursorEnd()
