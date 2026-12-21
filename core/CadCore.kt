@@ -34,9 +34,14 @@ interface Painter {
 
 /** A finished measurement left on the drawing (like DWG FastView), in the space it was taken in. */
 class Mark(
-    val kind: Int, val pts: List<DoubleArray>, val label: String, val layout: Layout?,
-    val lx: Double, val ly: Double, val ent: Entity? = null, val vp: Viewport? = null
-)
+    val kind: Int, val pts: MutableList<DoubleArray>, var label: String, val layout: Layout?,
+    var lx: Double, var ly: Double, val ent: Entity? = null, val vp: Viewport? = null
+) {
+    internal var rec: Rec? = null
+}
+
+/** One line of the measurement results list (updated when a measurement is stretched). */
+class Rec(var text: String)
 
 /** Printing options read by [displayColor]. */
 object PrintMode {
@@ -72,6 +77,8 @@ class Batch {
     val fills = ArrayList<FillItem>()
     val texts = ArrayList<TextPrim>()
     internal val snaps = FloatList(1024)
+    /** Snap points of model geometry seen through layout viewports, kept in double precision. */
+    internal val vpSnaps = DList(1024)
     var minX = Float.MAX_VALUE; internal set
     var minY = Float.MAX_VALUE; internal set
     var maxX = -Float.MAX_VALUE; internal set
@@ -122,15 +129,15 @@ class CadCore(private val dp: Float) {
     /** Unit assumed for drawings saved without one ("" = unitless). */
     var assumeUnit = ""
     /** Decimal places for measurements. */
-    var decimals = 3
+    var decimals = 2
     /** Colour (AutoCAD colour number) of new markup: pen, notes, rectangles, clouds, arrows. */
     var markupColor = 1
 
     private val marks = ArrayList<Mark>()
-    private val records = ArrayList<String>()
+    private val records = ArrayList<Rec>()
 
     /** Every measurement taken since the drawing opened, newest last. */
-    fun recordList(): List<String> = records.toList()
+    fun recordList(): List<String> = records.map { it.text }
     fun clearRecords() { records.clear() }
     /** Removes the measurements shown on the drawing. */
     fun clearMarks() { marks.clear(); pts.clear(); redraw(); status("Measurements cleared") }
@@ -260,8 +267,8 @@ class CadCore(private val dp: Float) {
                     b.fills.add(FillItem(p.color, p.polys))
                 }
                 is TextPrim -> {
+                    // no snap points on text: measuring must land on geometry, not on labels
                     b.texts.add(p)
-                    b.snaps.add2(p.x, p.y)
                     b.ext(p.x, p.y)
                 }
             }
@@ -295,7 +302,7 @@ class CadCore(private val dp: Float) {
                 while (i + 1 < vb.snaps.n) {
                     val sx = vp.k * a[i] + px
                     val sy = vp.k * a[i + 1] + py
-                    if (abs(sx - vp.cx) <= vp.w / 2 && abs(sy - vp.cy) <= vp.h / 2) lb.snaps.add2(sx.toFloat(), sy.toFloat())
+                    if (abs(sx - vp.cx) <= vp.w / 2 && abs(sy - vp.cy) <= vp.h / 2) { lb.vpSnaps.add(sx); lb.vpSnaps.add(sy) }
                     i += 2
                 }
             }
@@ -467,7 +474,11 @@ class CadCore(private val dp: Float) {
             val green = 0xFF00E676.toInt()
             p.line(x - r, y, x + r, y, green, 1.5f * dp)
             p.line(x, y - r, x, y + r, green, 1.5f * dp)
-            if (lastSnapHit) p.strokeRect(x - 6 * dp, y - 6 * dp, x + 6 * dp, y + 6 * dp, green, 1.5f * dp)
+            if (lastSnapKind == 1) p.strokeRect(x - 6 * dp, y - 6 * dp, x + 6 * dp, y + 6 * dp, green, 1.5f * dp)
+            else if (lastSnapKind == 2) {
+                p.line(x - 6 * dp, y - 6 * dp, x + 6 * dp, y + 6 * dp, green, 1.5f * dp)
+                p.line(x - 6 * dp, y + 6 * dp, x + 6 * dp, y - 6 * dp, green, 1.5f * dp)
+            }
         }
         stroke?.let { st ->
             var k = 0
@@ -528,12 +539,134 @@ class CadCore(private val dp: Float) {
         p.label(lx, ly, m.label, 0xFFFFFFFF.toInt(), labelBg, 13 * dp)
     }
 
+    private fun recText(label: String) = label.replace('\n', ' ') + (layoutCur?.let { " (layout ${it.name})" } ?: "")
+
     private fun record(kind: Int, list: List<DoubleArray>, label: String, lx: Double, ly: Double, ent: Entity? = null, vp: Viewport? = null) {
-        marks.add(Mark(kind, list.map { it.copyOf() }, label, layoutCur, lx, ly, ent, vp))
+        val m = Mark(kind, list.map { it.copyOf() }.toMutableList(), label, layoutCur, lx, ly, ent, vp)
+        val r = Rec(recText(label))
+        m.rec = r
+        marks.add(m)
         if (marks.size > 100) marks.removeAt(0)
-        val where = layoutCur?.let { " (layout ${it.name})" } ?: ""
-        records.add(label.replace('\n', ' ') + where)
+        records.add(r)
         if (records.size > 500) records.removeAt(0)
+    }
+
+    // ------------------------------------------------------------------ measurement results
+
+    private class Eval(val status: String, val label: String, val lx: Double, val ly: Double)
+
+    /** Works out a measurement from its points (local coordinates of the current space). */
+    private fun evaluate(kind: Int, q: List<DoubleArray>): Eval? {
+        val d = doc ?: return null
+        val inLayout = layoutCur != null
+        when (kind) {
+            DIST -> {
+                if (q.size < 2) return null
+                val vp = measureVp(q)
+                val model = vp != null || !inLayout
+                val sc = if (vp != null) 1 / vp.k else 1.0
+                val dx = (q[1][0] - q[0][0]) * sc
+                val dy = (q[1][1] - q[0][1]) * sc
+                val len = lenText(hypot(dx, dy), model)
+                return Eval("Distance $len   ΔX ${lenText(abs(dx), model)}   ΔY ${lenText(abs(dy), model)}   Angle ${angText(atan2(dy, dx))}",
+                    len, (q[0][0] + q[1][0]) / 2, (q[0][1] + q[1][1]) / 2)
+            }
+            AREA -> {
+                if (q.size < 3) return null
+                var a = 0.0; var per = 0.0; var cx = 0.0; var cy = 0.0
+                for (k in q.indices) {
+                    val p = q[k]; val r = q[(k + 1) % q.size]
+                    a += p[0] * r[1] - r[0] * p[1]
+                    per += hypot(r[0] - p[0], r[1] - p[1])
+                    cx += p[0]; cy += p[1]
+                }
+                val vp = measureVp(q)
+                val model = vp != null || !inLayout
+                val sc = if (vp != null) 1 / vp.k else 1.0
+                a = abs(a) / 2 * sc * sc
+                per *= sc
+                return Eval("Area ${areaText(a, model)}   Perimeter ${lenText(per, model)}", areaText(a, model), cx / q.size, cy / q.size)
+            }
+            ANGLE -> {
+                if (q.size < 3) return null
+                val v = q[1]
+                var ang = atan2(q[2][1] - v[1], q[2][0] - v[0]) - atan2(q[0][1] - v[1], q[0][0] - v[0])
+                while (ang < 0) ang += 2 * PI
+                if (ang > PI) ang = 2 * PI - ang
+                val txt = angText(ang)
+                return Eval("Angle $txt   (outside ${angText(2 * PI - ang)})", txt, v[0], v[1])
+            }
+            COORD -> {
+                val p = q.firstOrNull() ?: return null
+                val vp = measureVp(listOf(p))
+                val label = if (vp != null) "X ${f3(vp.mx + (p[0] - vp.cx) / vp.k)}  Y ${f3(vp.my + (p[1] - vp.cy) / vp.k)}"
+                    else "X ${f3(p[0] + (if (inLayout) 0.0 else d.originX))}  Y ${f3(p[1] + (if (inLayout) 0.0 else d.originY))}"
+                return Eval(label + if (vp == null && inLayout) " (sheet)" else "", label, p[0], p[1])
+            }
+        }
+        return null
+    }
+
+    // ------------------------------------------------------------------ stretching a measurement
+
+    private var grabMark: Mark? = null
+    private var grabIndex = -1
+    private var grabPending = false
+
+    /**
+     * Touch down: if it lands on a point of a measurement (finished, or one being made), that point
+     * can be dragged to a new place, like DWG FastView. Returns true when a point was grabbed; the platform
+     * then calls [grabMove] once the finger really moves (else [grabEnd] and treat it as a tap).
+     */
+    fun grabStart(x: Float, y: Float): Boolean {
+        if (doc == null || tool !in setOf(DIST, AREA, ANGLE, COORD, LINE, CIRCLE, RECT, CLOUD, ARROW, DIM)) return false
+        val reach = 26 * dp
+        var best = reach * reach
+        grabMark = null; grabIndex = -1; grabPending = false
+        for ((i, p) in pts.withIndex()) {
+            val dx = sx(p[0]) - x; val dy = sy(p[1]) - y
+            val d2 = dx * dx + dy * dy
+            if (d2 < best) { best = d2; grabIndex = i; grabPending = true }
+        }
+        if (tool in setOf(DIST, AREA, ANGLE, COORD)) {
+            for (m in marks.asReversed()) {
+                if (m.layout !== layoutCur || m.kind != tool) continue
+                for ((i, p) in m.pts.withIndex()) {
+                    val dx = sx(p[0]) - x; val dy = sy(p[1]) - y
+                    val d2 = dx * dx + dy * dy
+                    if (d2 < best) { best = d2; grabIndex = i; grabPending = false; grabMark = m }
+                }
+            }
+        }
+        return grabIndex >= 0
+    }
+
+    val grabbing: Boolean get() = grabIndex >= 0
+
+    fun grabMove(x: Float, y: Float) {
+        if (grabIndex < 0) return
+        loupe = floatArrayOf(x, y)
+        val p = snap(x, y)
+        val m = grabMark
+        if (grabPending) {
+            if (grabIndex < pts.size) pts[grabIndex] = p
+            evaluate(tool, pts)?.let { status(it.status) }
+        } else if (m != null && grabIndex < m.pts.size) {
+            m.pts[grabIndex] = p
+            evaluate(m.kind, m.pts)?.let { e ->
+                m.label = e.label; m.lx = e.lx; m.ly = e.ly
+                m.rec?.text = recText(e.label)
+                status(e.status)
+            }
+        }
+        redraw()
+    }
+
+    fun grabEnd() {
+        if (grabIndex < 0) return
+        grabIndex = -1; grabMark = null; grabPending = false
+        loupe = null
+        redraw()
     }
 
     // ------------------------------------------------------------------ pen & magnifier
@@ -655,13 +788,19 @@ class CadCore(private val dp: Float) {
         return fixed(a, 2.coerceAtMost(decimals)) + "°"
     }
 
-    private var lastSnapHit = false
+    /** 0 = free point, 1 = on an end/corner/centre/midpoint, 2 = on a line. */
+    private var lastSnapKind = 0
+    private val lastSnapHit: Boolean get() = lastSnapKind != 0
 
-    /** Nearest snap point within reach of the finger, otherwise the tapped point (local coordinates). */
+    /**
+     * Where a tap lands (local coordinates): the nearest end, corner, centre or midpoint within reach of
+     * the finger; failing that, the nearest point on a line close by (so wall-to-wall distances work);
+     * otherwise the tapped point itself.
+     */
     private fun snap(x: Float, y: Float): DoubleArray {
-        lastSnapHit = false
+        lastSnapKind = 0
         val b = batch ?: return localOf(x, y)
-        val tol = 24 * dp
+        val tol = 22 * dp
         var best = tol * tol
         var bi = -1
         val a = b.snaps.a
@@ -673,8 +812,54 @@ class CadCore(private val dp: Float) {
             if (d2 < best) { best = d2; bi = k }
             k += 2
         }
-        lastSnapHit = bi >= 0
-        return if (bi >= 0) doubleArrayOf(a[bi].toDouble(), a[bi + 1].toDouble()) else localOf(x, y)
+        var hitD: DoubleArray? = if (bi >= 0) doubleArrayOf(a[bi].toDouble(), a[bi + 1].toDouble()) else null
+        val va = b.vpSnaps.a
+        k = 0
+        while (k + 1 < b.vpSnaps.n) {
+            val dx = (va[k] * scale + tx - x).toFloat()
+            val dy = (-va[k + 1] * scale + ty - y).toFloat()
+            val d2 = dx * dx + dy * dy
+            if (d2 < best) { best = d2; hitD = doubleArrayOf(va[k], va[k + 1]) }
+            k += 2
+        }
+        if (hitD != null) { lastSnapKind = 1; return hitD }
+        // nearest point on a visible line
+        val p = localOf(x, y)
+        val lineTol = (12 * dp / scale).toDouble()
+        var bestD = lineTol
+        var hit: DoubleArray? = null
+        fun scan(arr: FloatArray, n: Int, k2: Float, ox: Double, oy: Double) {
+            // arr holds segment pairs in batch coordinates; batch -> local = arr * k2 + (ox, oy)
+            var i = 0
+            while (i + 3 < n) {
+                val ax = arr[i] * k2 + ox; val ay = arr[i + 1] * k2 + oy
+                val bx = arr[i + 2] * k2 + ox; val by = arr[i + 3] * k2 + oy
+                i += 4
+                if (p[0] < minOf(ax, bx) - bestD || p[0] > maxOf(ax, bx) + bestD || p[1] < minOf(ay, by) - bestD || p[1] > maxOf(ay, by) + bestD) continue
+                val vx = bx - ax; val vy = by - ay
+                val l2 = vx * vx + vy * vy
+                val t = if (l2 == 0.0) 0.0 else (((p[0] - ax) * vx + (p[1] - ay) * vy) / l2).coerceIn(0.0, 1.0)
+                val qx = ax + t * vx; val qy = ay + t * vy
+                val dd = hypot(p[0] - qx, p[1] - qy)
+                if (dd < bestD) { bestD = dd; hit = doubleArrayOf(qx, qy) }
+            }
+        }
+        for (fl in b.segMap.values) scan(fl.a, fl.n, 1f, 0.0, 0.0)
+        val d = doc
+        val l = layoutCur
+        if (d != null && l != null) {
+            val vp = measureVp(listOf(p))
+            if (vp != null) {
+                val vb = vpBatch(d, vp)
+                if (vb != null) {
+                    val px = vp.cx - vp.k * (vp.mx - d.originX)
+                    val py = vp.cy - vp.k * (vp.my - d.originY)
+                    for (fl in vb.segMap.values) scan(fl.a, fl.n, vp.k.toFloat(), px, py)
+                }
+            }
+        }
+        hit?.let { lastSnapKind = 2; return it }
+        return p
     }
 
     private fun segDist(px: Double, py: Double, ax: Double, ay: Double, bx: Double, by: Double): Double {
@@ -937,14 +1122,9 @@ class CadCore(private val dp: Float) {
                 if (pts.size >= 2) pts.clear()
                 pts.add(snap(x, y))
                 if (pts.size == 2) {
-                    val vp = measureVp(pts)
-                    val model = vp != null || !inLayout
-                    val sc = if (vp != null) 1 / vp.k else 1.0
-                    val dx = (pts[1][0] - pts[0][0]) * sc
-                    val dy = (pts[1][1] - pts[0][1]) * sc
-                    val len = lenText(hypot(dx, dy), model)
-                    status("Distance $len   ΔX ${lenText(abs(dx), model)}   ΔY ${lenText(abs(dy), model)}   Angle ${angText(atan2(dy, dx))}")
-                    record(DIST, pts, len, (pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2)
+                    val e = evaluate(DIST, pts)!!
+                    status(e.status + "   (drag an end to adjust)")
+                    record(DIST, pts, e.label, e.lx, e.ly)
                     pts.clear()
                 } else status("Tap the second point")
             }
@@ -956,37 +1136,20 @@ class CadCore(private val dp: Float) {
                     val last = pts.last()
                     val closing = pts.size >= 4 && hypot(sx(first[0]) - sx(last[0]), sy(first[1]) - sy(last[1])) < 14 * dp
                     if (closing) pts.removeAt(pts.size - 1)
-                    var a = 0.0
-                    var per = 0.0
-                    var cx = 0.0; var cy = 0.0
-                    for (k in pts.indices) {
-                        val p = pts[k]
-                        val q = pts[(k + 1) % pts.size]
-                        a += p[0] * q[1] - q[0] * p[1]
-                        per += hypot(q[0] - p[0], q[1] - p[1])
-                        cx += p[0]; cy += p[1]
-                    }
-                    val vp = measureVp(pts)
-                    val model = vp != null || !inLayout
-                    val sc = if (vp != null) 1 / vp.k else 1.0
-                    a = abs(a) / 2 * sc * sc
-                    per *= sc
-                    val txt = "Area ${areaText(a, model)}   Perimeter ${lenText(per, model)}"
+                    val e = evaluate(AREA, pts)!!
                     if (closing) {
-                        record(AREA, pts, areaText(a, model), cx / pts.size, cy / pts.size)
+                        record(AREA, pts, e.label, e.lx, e.ly)
                         pts.clear()
-                        status("$txt   (kept on the drawing)")
-                    } else status("$txt   (${pts.size} points; tap the first point to finish)")
+                        status("${e.status}   (kept on the drawing; drag a corner to adjust)")
+                    } else status("${e.status}   (${pts.size} points; tap the first point to finish)")
                 } else status("Point ${pts.size} set. Tap more corners")
             }
             COORD -> {
                 pts.clear()
                 val p = snap(x, y)
-                val vp = measureVp(listOf(p))
-                val label = if (vp != null) "X ${f3(vp.mx + (p[0] - vp.cx) / vp.k)}  Y ${f3(vp.my + (p[1] - vp.cy) / vp.k)}"
-                    else "X ${f3(p[0] + ox)}  Y ${f3(p[1] + oy)}"
-                status(label + if (vp == null && inLayout) " (sheet)" else "")
-                record(COORD, listOf(p), label, p[0], p[1])
+                val e = evaluate(COORD, listOf(p))!!
+                status(e.status)
+                record(COORD, listOf(p), e.label, p[0], p[1])
             }
             ANGLE -> {
                 pts.add(snap(x, y))
@@ -994,13 +1157,9 @@ class CadCore(private val dp: Float) {
                     1 -> status("Tap the corner")
                     2 -> status("Tap a point on the second side")
                     else -> {
-                        val v = pts[1]
-                        var ang = atan2(pts[2][1] - v[1], pts[2][0] - v[0]) - atan2(pts[0][1] - v[1], pts[0][0] - v[0])
-                        while (ang < 0) ang += 2 * PI
-                        if (ang > PI) ang = 2 * PI - ang
-                        val txt = angText(ang)
-                        status("Angle $txt   (outside ${angText(2 * PI - ang)})")
-                        record(ANGLE, pts, txt, v[0], v[1])
+                        val e = evaluate(ANGLE, pts)!!
+                        status(e.status)
+                        record(ANGLE, pts, e.label, e.lx, e.ly)
                         pts.clear()
                     }
                 }

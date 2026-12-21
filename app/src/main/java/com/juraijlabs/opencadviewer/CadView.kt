@@ -269,7 +269,50 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
         }
     }
 
+    // Dragging the end of a measurement stretches it (like DWG FastView); a touch that doesn't move is a tap.
+    private var grab = false
+    private var grabMoved = false
+    private var downX = 0f
+    private var downY = 0f
+
+    private fun handleGrab(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                grab = core.grabStart(ev.x, ev.y)
+                grabMoved = false
+                downX = ev.x; downY = ev.y
+                return grab
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!grab) return false
+                if (!grabMoved && kotlin.math.hypot(ev.x - downX, ev.y - downY) > 8 * dp) {
+                    grabMoved = true
+                    performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                }
+                if (grabMoved) { core.grabMove(ev.x, ev.y); magnifier?.show(ev.x, ev.y) }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!grab) return false
+                grab = false
+                magnifier?.dismiss()
+                core.grabEnd()
+                if (!grabMoved) core.tap(ev.x, ev.y)
+                return true
+            }
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                if (!grab) return false
+                grab = false
+                magnifier?.dismiss()
+                core.grabEnd()
+                return ev.actionMasked == MotionEvent.ACTION_CANCEL
+            }
+        }
+        return grab
+    }
+
     override fun onTouchEvent(ev: MotionEvent): Boolean {
+        if (handleGrab(ev)) return true
         if (core.loupeActive) {
             gestures.onTouchEvent(ev)
             when (ev.actionMasked) {

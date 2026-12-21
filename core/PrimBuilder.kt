@@ -165,8 +165,13 @@ class PrimBuilder(private val doc: CadDocument) {
             val j = (i + 1) % n
             bulgeSeg(f, m, xs[i], ys[i], xs[j], ys[j], bs[i])
         }
-        val sn = FloatList(n * 2)
+        val sn = FloatList(n * 4)
         for (i in 0 until n) sn.pt(m, xs[i], ys[i])
+        // midpoints of straight segments
+        for (i in 0 until segs) {
+            val j = (i + 1) % n
+            if (bs[i] == 0.0) sn.pt(m, (xs[i] + xs[j]) / 2, (ys[i] + ys[j]) / 2)
+        }
         line(layer, color, f, sn.toArray())
     }
 
@@ -180,7 +185,8 @@ class PrimBuilder(private val doc: CadDocument) {
             "LINE" -> {
                 val f = FloatList(4)
                 f.pt(m, s.d(10), s.d(20)); f.pt(m, s.d(11), s.d(21))
-                line(layer, color, f, f.toArray())
+                // snap to both ends and the midpoint
+                line(layer, color, f, floatArrayOf(f.a[0], f.a[1], f.a[2], f.a[3], (f.a[0] + f.a[2]) / 2, (f.a[1] + f.a[3]) / 2))
             }
             "CIRCLE" -> {
                 val o = ocs(m, s)

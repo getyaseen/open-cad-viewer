@@ -62,7 +62,7 @@ class MainActivity : AppCompatActivity() {
         cad.onStatus = { status.text = it }
         getPreferences(MODE_PRIVATE).let {
             cad.core.showUnit = it.getString("showUnit", "") ?: ""
-            cad.core.decimals = it.getInt("decimals", 3)
+            cad.core.decimals = it.getInt("decimals", 2)
         }
         cad.onAskText = { title, cb -> askText(title, cb) }
         cad.onEdited = { updateTitle() }

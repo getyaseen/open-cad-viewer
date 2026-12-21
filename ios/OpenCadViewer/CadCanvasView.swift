@@ -423,6 +423,25 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
             }
             return
         }
+        // Dragging the end of a measurement stretches it (with the magnifier) instead of moving the drawing.
+        if g.state == .began {
+            let t = g.translation(in: self)
+            let start = CGPoint(x: p.x - t.x, y: p.y - t.y)
+            grabbingPoint = core.grabStart(x: Float(start.x), y: Float(start.y))
+        }
+        if grabbingPoint {
+            switch g.state {
+            case .began, .changed:
+                loupePoint = p
+                core.grabMove(x: Float(p.x), y: Float(p.y))
+                if g.state == .began { haptic.impactOccurred() }
+            default:
+                loupePoint = nil
+                grabbingPoint = false
+                core.grabEnd()
+            }
+            return
+        }
         switch g.state {
         case .began:
             interacting = true
@@ -434,6 +453,8 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
             endInteraction()
         }
     }
+
+    private var grabbingPoint = false
 
     private func endInteraction() {
         interacting = false
