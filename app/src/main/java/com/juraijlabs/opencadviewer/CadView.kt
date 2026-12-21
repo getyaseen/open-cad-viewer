@@ -172,6 +172,20 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
                 lb.ext((vp.cx + vp.w / 2).toFloat(), (vp.cy + vp.h / 2).toFloat())
             }
             l.limits?.let { lb.ext(it[0].toFloat(), it[1].toFloat()); lb.ext(it[2].toFloat(), it[3].toFloat()) }
+            // Snap to model geometry seen through each viewport, not only to the sheet's own lines.
+            for (vp in l.viewports) {
+                val vb = vpBatch(d, vp) ?: continue
+                val px = vp.cx - vp.k * (vp.mx - d.originX)
+                val py = vp.cy - vp.k * (vp.my - d.originY)
+                val a = vb.snaps.a
+                var i = 0
+                while (i + 1 < vb.snaps.n) {
+                    val sx = vp.k * a[i] + px
+                    val sy = vp.k * a[i + 1] + py
+                    if (abs(sx - vp.cx) <= vp.w / 2 && abs(sy - vp.cy) <= vp.h / 2) lb.snaps.add2(sx.toFloat(), sy.toFloat())
+                    i += 2
+                }
+            }
             layoutBatch = lb
             batch = lb
         }
@@ -605,6 +619,15 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
 
     private val redoStack = ArrayList<ArrayList<Entity>>()
 
+    /** In a layout, points inside one viewport are measured in model units (like AutoCAD and DWG FastView). */
+    private fun measureVp(list: List<DoubleArray>): Viewport? {
+        val l = layoutCur ?: return null
+        return l.viewports.filter { vp -> list.all { abs(it[0] - vp.cx) <= vp.w / 2 + 1e-9 && abs(it[1] - vp.cy) <= vp.h / 2 + 1e-9 } }
+            .minByOrNull { it.w * it.h }
+    }
+
+    private fun modelUnit(): String = doc?.unitName?.let { if (it.isEmpty()) "" else " $it" } ?: ""
+
     private fun pushUndo() {
         val d = doc ?: return
         redoStack.clear()
@@ -684,10 +707,13 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
                 if (pts.size >= 2) pts.clear()
                 pts.add(snap(x, y))
                 if (pts.size == 2) {
-                    val dx = pts[1][0] - pts[0][0]
-                    val dy = pts[1][1] - pts[0][1]
+                    val vp = measureVp(pts)
+                    val sc = if (vp != null) 1 / vp.k else 1.0
+                    val u = if (vp != null || layoutCur == null) modelUnit() else unit()
+                    val dx = (pts[1][0] - pts[0][0]) * sc
+                    val dy = (pts[1][1] - pts[0][1]) * sc
                     val ang = Math.toDegrees(atan2(dy, dx)).let { if (it < 0) it + 360 else it }
-                    status("Distance ${f3(hypot(dx, dy))}${unit()}   ΔX ${f3(dx)}   ΔY ${f3(dy)}   Angle ${String.format(Locale.US, "%.1f", ang)}°")
+                    status("Distance ${f3(hypot(dx, dy))}$u   ΔX ${f3(dx)}   ΔY ${f3(dy)}   Angle ${String.format(Locale.US, "%.1f", ang)}°")
                 } else status("Tap the second point")
             }
             Tool.AREA -> {
@@ -701,22 +727,27 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
                         a += p[0] * q[1] - q[0] * p[1]
                         per += hypot(q[0] - p[0], q[1] - p[1])
                     }
-                    a = abs(a) / 2
-                    val u = d.unitName
+                    val vp = measureVp(pts)
+                    val sc = if (vp != null) 1 / vp.k else 1.0
+                    a = abs(a) / 2 * sc * sc
+                    per *= sc
+                    val u = if (vp != null || layoutCur == null) d.unitName else ""
                     val extra = when (u) {
                         "mm" -> "  (${f3(a / 1e6)} m²)"
                         "cm" -> "  (${f3(a / 1e4)} m²)"
                         "ft" -> "  (${f3(a * 0.09290304)} m²)"
                         else -> ""
                     }
-                    status("Area ${f3(a)}${if (u.isEmpty()) "" else " $u²"}$extra   Perimeter ${f3(per)}${unit()}   (${pts.size} points; pick the tool again to restart)")
+                    status("Area ${f3(a)}${if (u.isEmpty()) "" else " $u²"}$extra   Perimeter ${f3(per)}${if (vp != null) modelUnit() else unit()}   (${pts.size} points; pick the tool again to restart)")
                 } else status("Point ${pts.size} set. Tap more corners")
             }
             Tool.COORD -> {
                 pts.clear()
                 val p = snap(x, y)
                 pts.add(p)
-                status("X ${f3(p[0] + ox)}   Y ${f3(p[1] + oy)}")
+                val vp = measureVp(listOf(p))
+                if (vp != null) status("X ${f3(vp.mx + (p[0] - vp.cx) / vp.k)}   Y ${f3(vp.my + (p[1] - vp.cy) / vp.k)}${modelUnit()}")
+                else status("X ${f3(p[0] + ox)}   Y ${f3(p[1] + oy)}")
             }
             Tool.LINE -> {
                 val p = snap(x, y)
