@@ -415,6 +415,7 @@ class MainActivity : AppCompatActivity() {
     private var pdfOrient = 0 // 0 = auto, 1 = portrait, 2 = landscape
     private var pdfMono = false
     private var pdfWhole = true
+    private var pdfSmall = true
 
     /** PDF settings like DWG FastView: paper size, orientation, colour, and what to print. */
     private fun sharePdf() {
@@ -439,14 +440,16 @@ class MainActivity : AppCompatActivity() {
         spinner("Orientation", listOf("Automatic", "Portrait", "Landscape"), pdfOrient) { pdfOrient = it }
         spinner("Colour", listOf("Colour", "Black and white"), if (pdfMono) 1 else 0) { pdfMono = it == 1 }
         spinner("Print", listOf("Whole drawing / sheet", "What is on screen"), if (pdfWhole) 0 else 1) { pdfWhole = it == 0 }
+        spinner("File size", listOf("Small (compressed picture, 200 dpi)", "Sharp vector (larger file)"), if (pdfSmall) 0 else 1) { pdfSmall = it == 0 }
         MaterialAlertDialogBuilder(this)
             .setTitle("Export PDF")
             .setView(box)
             .setPositiveButton("Share") { _, _ ->
                 val f = File(shareDir(), baseName() + ".pdf")
                 FileOutputStream(f).use {
-                    cad.exportPdf(it, paperSizes[pdfPaper].second, when (pdfOrient) { 1 -> false; 2 -> true; else -> null }, pdfMono, pdfWhole)
+                    cad.exportPdf(it, paperSizes[pdfPaper].second, when (pdfOrient) { 1 -> false; 2 -> true; else -> null }, pdfMono, pdfWhole, pdfSmall)
                 }
+                status.text = "PDF ready: ${f.length() / 1024} KB"
                 shareFile(f, "application/pdf")
             }
             .setNegativeButton("Cancel", null)

@@ -66,6 +66,55 @@ final class CGPainter: NSObject, Painter {
     weak var canvas: CadCanvasView?
     let pixel: CGFloat
 
+    /// Vector PDF: skip lines and fills outside the clip.
+    var cull = false
+
+    /// Segment pairs (move, line) of [path] that touch [r].
+    private func culledSegs(_ path: CGPath, _ r: CGRect) -> CGPath {
+        let out = CGMutablePath()
+        var start = CGPoint.zero
+        path.applyWithBlock { e in
+            let el = e.pointee
+            switch el.type {
+            case .moveToPoint: start = el.points[0]
+            case .addLineToPoint:
+                let end = el.points[0]
+                let seg = CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x), height: abs(end.y - start.y))
+                if seg.insetBy(dx: -0.001, dy: -0.001).intersects(r) { out.move(to: start); out.addLine(to: end) }
+                start = end
+            default: break
+            }
+        }
+        return out
+    }
+
+    /// Closed polygons of [path] whose bounds touch [r].
+    private func culledFills(_ path: CGPath, _ r: CGRect) -> CGPath {
+        let out = CGMutablePath()
+        var poly: [CGPoint] = []
+        func flush() {
+            if poly.count >= 3 {
+                var minX = CGFloat.greatestFiniteMagnitude, minY = minX, maxX = -minX, maxY = -minX
+                for p in poly { minX = min(minX, p.x); maxX = max(maxX, p.x); minY = min(minY, p.y); maxY = max(maxY, p.y) }
+                if CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY).insetBy(dx: -0.001, dy: -0.001).intersects(r) {
+                    out.addLines(between: poly); out.closeSubpath()
+                }
+            }
+            poly.removeAll()
+        }
+        path.applyWithBlock { e in
+            let el = e.pointee
+            switch el.type {
+            case .moveToPoint: flush(); poly.append(el.points[0])
+            case .addLineToPoint: poly.append(el.points[0])
+            case .closeSubpath: flush()
+            default: break
+            }
+        }
+        flush()
+        return out
+    }
+
     init(ctx: CGContext, canvas: CadCanvasView?, pixel: CGFloat) {
         self.ctx = ctx; self.canvas = canvas; self.pixel = pixel
     }
@@ -98,16 +147,22 @@ final class CGPainter: NSObject, Painter {
         let sc = CGFloat(s)
         ctx.saveGState()
         ctx.concatenate(CGAffineTransform(a: sc, b: 0, c: 0, d: -sc, tx: CGFloat(tx), ty: CGFloat(ty)))
+        // Vector PDF: write only what falls inside the clip (each viewport would otherwise repeat the whole model).
+        let box: CGRect? = cull ? ctx.boundingBoxOfClipPath.insetBy(dx: -2 / max(sc, 1e-12), dy: -2 / max(sc, 1e-12)) : nil
         for f in c.fills {
+            let path = box.map { culledFills(f.path, $0) } ?? f.path
+            if path.isEmpty { continue }
             ctx.setFillColor(argbColor(CadCoreKt.displayColor(c: f.color, dark: dark)).cgColor)
-            ctx.addPath(f.path)
+            ctx.addPath(path)
             ctx.fillPath(using: .evenOdd)
         }
         ctx.setLineWidth(pixel / max(sc, 1e-12))
         ctx.setLineCap(.butt)
         for g in c.segs {
+            let path = box.map { culledSegs(g.path, $0) } ?? g.path
+            if path.isEmpty { continue }
             ctx.setStrokeColor(argbColor(CadCoreKt.displayColor(c: g.color, dark: dark)).cgColor)
-            ctx.addPath(g.path)
+            ctx.addPath(path)
             ctx.strokePath()
         }
         ctx.restoreGState()
@@ -392,8 +447,10 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
 
     /// A one-page PDF on white paper. [paper] in points (A4 = 595 x 842); [landscape] nil = match the screen;
     /// [mono] prints everything black; [whole] fits the whole drawing or layout sheet instead of the current view.
+    /// [compressed] (default): the page is one JPEG picture at up to 200 dpi, a small file whatever the drawing;
+    /// otherwise vector lines, only those on the page.
     func exportPDF(to url: URL, paper: CGSize = CGSize(width: 595, height: 842), landscape: Bool? = nil,
-                   mono: Bool = false, whole: Bool = false) throws {
+                   mono: Bool = false, whole: Bool = false, compressed: Bool = true) throws {
         let w = max(bounds.width, 1), h = max(bounds.height, 1)
         let land = landscape ?? (w >= h)
         let long = max(paper.width, paper.height), short = min(paper.width, paper.height)
@@ -401,6 +458,31 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
         let margin: CGFloat = 18
         let pw = page.width - 2 * margin, ph = page.height - 2 * margin
         let v = core.pdfView(pw: Float(pw), ph: Float(ph), vw: Int32(w), vh: Int32(h), whole: whole)
+        PrintMode.shared.mono = mono
+        defer { PrintMode.shared.mono = false }
+        if compressed {
+            // up to 200 dpi, but never more than ~16 million pixels (memory)
+            let k = min(200.0 / 72.0, (16_000_000.0 / Double(page.width * page.height)).squareRoot())
+            let iw = Int(Double(page.width) * k), ih = Int(Double(page.height) * k)
+            let format = UIGraphicsImageRendererFormat.default()
+            format.scale = 1
+            format.opaque = true
+            let img = UIGraphicsImageRenderer(size: CGSize(width: iw, height: ih), format: format).image { r in
+                let c = r.cgContext
+                c.setFillColor(UIColor.white.cgColor)
+                c.fill(CGRect(x: 0, y: 0, width: iw, height: ih))
+                let kf = CGFloat(k)
+                c.translateBy(x: margin * kf, y: margin * kf)
+                c.clip(to: CGRect(x: 0, y: 0, width: pw * kf, height: ph * kf))
+                let p = CGPainter(ctx: c, canvas: nil, pixel: 1)
+                let kk = Float(k)
+                core.renderView(p: p, s: v.get(index: 0) * kk, tx: v.get(index: 1) * kk, ty: v.get(index: 2) * kk,
+                                dark: false, w: Int32(pw * kf), h: Int32(ph * kf))
+            }
+            guard let jpeg = img.jpegData(compressionQuality: 0.8) else { throw CocoaError(.fileWriteUnknown) }
+            try JpegPdf.page(jpeg: jpeg, imgW: iw, imgH: ih, pageW: page.width, pageH: page.height).write(to: url)
+            return
+        }
         try UIGraphicsPDFRenderer(bounds: page).writePDF(to: url) { r in
             r.beginPage()
             let c = r.cgContext
@@ -410,10 +492,9 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
             c.translateBy(x: margin, y: margin)
             c.clip(to: CGRect(x: 0, y: 0, width: pw, height: ph))
             let p = CGPainter(ctx: c, canvas: nil, pixel: 0.3)
-            PrintMode.shared.mono = mono
+            p.cull = true
             core.renderView(p: p, s: v.get(index: 0), tx: v.get(index: 1), ty: v.get(index: 2),
                             dark: false, w: Int32(pw), h: Int32(ph))
-            PrintMode.shared.mono = false
             c.restoreGState()
         }
     }
@@ -544,5 +625,34 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
             loupePoint = nil
             core.loupeCancel()
         }
+    }
+}
+
+/// A one-page PDF holding one JPEG picture (the same file layout as the Android app's PdfWriter).
+enum JpegPdf {
+    static func page(jpeg: Data, imgW: Int, imgH: Int, pageW: CGFloat, pageH: CGFloat) -> Data {
+        var out = Data()
+        var offsets = [Int](repeating: 0, count: 6)
+        func add(_ s: String) { out.append(s.data(using: .isoLatin1)!) }
+        let pw = String(format: "%.3f", Double(pageW)), ph = String(format: "%.3f", Double(pageH))
+        add("%PDF-1.4\n")
+        offsets[1] = out.count
+        add("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        offsets[2] = out.count
+        add("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+        offsets[3] = out.count
+        add("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 \(pw) \(ph)] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n")
+        offsets[4] = out.count
+        add("4 0 obj\n<< /Type /XObject /Subtype /Image /Width \(imgW) /Height \(imgH) /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length \(jpeg.count) >>\nstream\n")
+        out.append(jpeg)
+        add("\nendstream\nendobj\n")
+        let content = "q \(pw) 0 0 \(ph) 0 0 cm /Im0 Do Q\n"
+        offsets[5] = out.count
+        add("5 0 obj\n<< /Length \(content.utf8.count) >>\nstream\n\(content)\nendstream\nendobj\n")
+        let xref = out.count
+        add("xref\n0 6\n0000000000 65535 f \n")
+        for i in 1...5 { add(String(format: "%010ld 00000 n \n", offsets[i])) }
+        add("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n")
+        return out
     }
 }

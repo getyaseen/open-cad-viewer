@@ -771,11 +771,12 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
     private var pdfOrient = 0 // 0 auto, 1 portrait, 2 landscape
     private var pdfMono = false
     private var pdfWhole = true
+    private var pdfSmall = true
 
     private func sharePDF() {
         guard needDoc() else { return }
         let orient = ["Automatic", "Portrait", "Landscape"]
-        let msg = "Paper \(paperSizes[pdfPaper].0) • \(orient[pdfOrient]) • \(pdfMono ? "Black and white" : "Colour") • \(pdfWhole ? "Whole drawing" : "What is on screen")"
+        let msg = "Paper \(paperSizes[pdfPaper].0) • \(orient[pdfOrient]) • \(pdfMono ? "Black and white" : "Colour") • \(pdfWhole ? "Whole drawing" : "What is on screen") • \(pdfSmall ? "Small file" : "Sharp vector")"
         let a = UIAlertController(title: "Export PDF", message: msg, preferredStyle: .actionSheet)
         a.addAction(UIAlertAction(title: "Share PDF", style: .default) { [weak self] _ in self?.writePDF() })
         a.addAction(UIAlertAction(title: "Paper size…", style: .default) { [weak self] _ in
@@ -791,6 +792,9 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         a.addAction(UIAlertAction(title: pdfWhole ? "Print what is on screen" : "Print the whole drawing", style: .default) { [weak self] _ in
             self?.pdfWhole.toggle(); self?.sharePDF()
         })
+        a.addAction(UIAlertAction(title: pdfSmall ? "Sharp vector PDF (larger file)" : "Small PDF (compressed picture)", style: .default) { [weak self] _ in
+            self?.pdfSmall.toggle(); self?.sharePDF()
+        })
         a.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         anchor(a)
         present(a, animated: true)
@@ -801,7 +805,10 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(base + ".pdf")
         let land: Bool? = pdfOrient == 0 ? nil : pdfOrient == 2
         do {
-            try canvas.exportPDF(to: url, paper: paperSizes[pdfPaper].1, landscape: land, mono: pdfMono, whole: pdfWhole)
+            try canvas.exportPDF(to: url, paper: paperSizes[pdfPaper].1, landscape: land, mono: pdfMono, whole: pdfWhole, compressed: pdfSmall)
+            if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int {
+                statusLabel.text = "PDF ready: \(size / 1024) KB"
+            }
             share(url)
         } catch { statusLabel.text = error.localizedDescription }
     }

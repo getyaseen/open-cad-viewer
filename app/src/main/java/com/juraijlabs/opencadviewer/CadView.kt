@@ -99,7 +99,9 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
         return caches.getOrPut(b) { BatchCache(b) }
     }
 
-    private inner class AndroidPainter(val canvas: Canvas) : Painter {
+    /** [cull] (vector PDF): only lines and fills that fall inside the clip are written, which keeps files small. */
+    private inner class AndroidPainter(val canvas: Canvas, val cull: Boolean = false) : Painter {
+        private val clip = android.graphics.Rect()
         private val viewM = Matrix()
         private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 0f }
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -131,10 +133,47 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
             viewM.setValues(floatArrayOf(s, 0f, tx, 0f, -s, ty, 0f, 0f, 1f))
             canvas.save()
             canvas.concat(viewM)
-            for ((col, path) in c.fills) { fillPaint.color = displayColor(col, dark); canvas.drawPath(path, fillPaint) }
+            var cx0 = -Float.MAX_VALUE; var cy0 = -Float.MAX_VALUE; var cx1 = Float.MAX_VALUE; var cy1 = Float.MAX_VALUE
+            if (cull && canvas.getClipBounds(clip)) {
+                // clip bounds in the drawing's own units (after the matrix), widened a little
+                cx0 = clip.left - 2f; cx1 = clip.right + 2f; cy0 = clip.top - 2f; cy1 = clip.bottom + 2f
+            }
+            if (!cull) {
+                for ((col, path) in c.fills) { fillPaint.color = displayColor(col, dark); canvas.drawPath(path, fillPaint) }
+            } else for (fi in 0 until batch.fillCount()) {
+                val f = batch.fillAt(fi)
+                val path = Path().apply { fillType = Path.FillType.EVEN_ODD }
+                var any = false
+                for (poly in f.polys) {
+                    if (poly.size < 6) continue
+                    var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+                    var k = 0
+                    while (k + 1 < poly.size) { minX = min(minX, poly[k]); maxX = maxOf(maxX, poly[k]); minY = min(minY, poly[k + 1]); maxY = maxOf(maxY, poly[k + 1]); k += 2 }
+                    if (maxX < cx0 || minX > cx1 || maxY < cy0 || minY > cy1) continue
+                    path.moveTo(poly[0], poly[1])
+                    k = 2
+                    while (k + 1 < poly.size) { path.lineTo(poly[k], poly[k + 1]); k += 2 }
+                    path.close(); any = true
+                }
+                if (any) { fillPaint.color = displayColor(f.color, dark); canvas.drawPath(path, fillPaint) }
+            }
             for (i in c.segs.indices) {
                 linePaint.color = displayColor(c.segColors[i], dark)
-                val a = c.segs[i]
+                var a = c.segs[i]
+                if (cull) {
+                    val keep = FloatArray(a.size)
+                    var m = 0
+                    var k = 0
+                    while (k + 3 < a.size) {
+                        val x0 = a[k]; val y0 = a[k + 1]; val x1 = a[k + 2]; val y1 = a[k + 3]
+                        if (!(maxOf(x0, x1) < cx0 || min(x0, x1) > cx1 || maxOf(y0, y1) < cy0 || min(y0, y1) > cy1)) {
+                            keep[m] = x0; keep[m + 1] = y0; keep[m + 2] = x1; keep[m + 3] = y1; m += 4
+                        }
+                        k += 4
+                    }
+                    if (m == 0) continue
+                    a = keep.copyOf(m)
+                }
                 var off = 0
                 while (off < a.size) {
                     val cnt = min(a.size - off, 65536)
@@ -421,9 +460,11 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
     /**
      * Writes a one-page PDF. [paper] is a size in points (A4 = 595 x 842); [landscape] null = match the screen;
      * [mono] prints every colour in black; [whole] fits the whole drawing instead of the current view.
+     * [compressed] (default): the page is one JPEG picture at up to 200 dpi, a small file whatever the drawing;
+     * otherwise vector lines, only those on the page.
      */
     fun exportPdf(os: OutputStream, paper: Pair<Int, Int> = Pair(595, 842), landscape: Boolean? = null,
-                  mono: Boolean = false, whole: Boolean = false) {
+                  mono: Boolean = false, whole: Boolean = false, compressed: Boolean = true) {
         val w = width.coerceAtLeast(1)
         val h = height.coerceAtLeast(1)
         val land = landscape ?: (w >= h)
@@ -431,20 +472,36 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
         val ph = if (land) min(paper.first, paper.second) else maxOf(paper.first, paper.second)
         val margin = 18f
         val v = core.pdfView(pw - 2 * margin, ph - 2 * margin, w, h, whole)
-        val pdf = PdfDocument()
-        val page = pdf.startPage(PdfDocument.PageInfo.Builder(pw, ph, 1).create())
-        val c = page.canvas
-        c.drawColor(0xFFFFFFFF.toInt())
-        c.save()
-        c.translate(margin, margin)
-        c.clipRect(0f, 0f, pw - 2 * margin, ph - 2 * margin)
         PrintMode.mono = mono
         try {
-            core.renderView(AndroidPainter(c), v[0], v[1], v[2], false, (pw - 2 * margin).toInt(), (ph - 2 * margin).toInt())
+            if (compressed) {
+                // up to 200 dpi, but never more than ~16 million pixels (memory)
+                val k = min(200f / 72f, kotlin.math.sqrt(16_000_000f / (pw.toFloat() * ph)))
+                val iw = (pw * k).toInt().coerceAtLeast(1); val ih = (ph * k).toInt().coerceAtLeast(1)
+                val bmp = Bitmap.createBitmap(iw, ih, Bitmap.Config.ARGB_8888)
+                val c = Canvas(bmp)
+                c.drawColor(0xFFFFFFFF.toInt())
+                c.translate(margin * k, margin * k)
+                c.clipRect(0f, 0f, (pw - 2 * margin) * k, (ph - 2 * margin) * k)
+                core.renderView(AndroidPainter(c), v[0] * k, v[1] * k, v[2] * k, false, ((pw - 2 * margin) * k).toInt(), ((ph - 2 * margin) * k).toInt())
+                val jpg = java.io.ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, 82, jpg)
+                bmp.recycle()
+                os.write(PdfWriter.jpegPage(jpg.toByteArray(), iw, ih, pw.toFloat(), ph.toFloat()))
+                return
+            }
+            val pdf = PdfDocument()
+            val page = pdf.startPage(PdfDocument.PageInfo.Builder(pw, ph, 1).create())
+            val c = page.canvas
+            c.drawColor(0xFFFFFFFF.toInt())
+            c.save()
+            c.translate(margin, margin)
+            c.clipRect(0f, 0f, pw - 2 * margin, ph - 2 * margin)
+            core.renderView(AndroidPainter(c, cull = true), v[0], v[1], v[2], false, (pw - 2 * margin).toInt(), (ph - 2 * margin).toInt())
+            c.restore()
+            pdf.finishPage(page)
+            pdf.writeTo(os)
+            pdf.close()
         } finally { PrintMode.mono = false }
-        c.restore()
-        pdf.finishPage(page)
-        pdf.writeTo(os)
-        pdf.close()
     }
 }
