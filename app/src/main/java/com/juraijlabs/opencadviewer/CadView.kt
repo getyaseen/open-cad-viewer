@@ -81,7 +81,7 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
     fun setDocument(d: CadDocument) {
         doc = d
         layoutCur = d.startLayout
-        selection.clear(); undo.clear(); pts.clear(); stroke = null
+        selection.clear(); undo.clear(); redoStack.clear(); pts.clear(); stroke = null
         rebuild()
         if (width > 0) fit() else needFit = true
     }
@@ -603,8 +603,11 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
         return found
     }
 
+    private val redoStack = ArrayList<ArrayList<Entity>>()
+
     private fun pushUndo() {
         val d = doc ?: return
+        redoStack.clear()
         undo.add(ArrayList(d.entities))
         if (undo.size > 20) undo.removeAt(0)
     }
@@ -626,10 +629,21 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
     fun undo() {
         val d = doc ?: return
         if (undo.isEmpty()) { status("Nothing to undo"); return }
+        redoStack.add(ArrayList(d.entities))
         d.entities = undo.removeAt(undo.size - 1)
         selection.clear(); pts.clear()
         edited()
         status("Undone")
+    }
+
+    fun redo() {
+        val d = doc ?: return
+        if (redoStack.isEmpty()) { status("Nothing to redo"); return }
+        undo.add(ArrayList(d.entities))
+        d.entities = redoStack.removeAt(redoStack.size - 1)
+        selection.clear(); pts.clear()
+        edited()
+        status("Redone")
     }
 
     fun deleteSelection() {

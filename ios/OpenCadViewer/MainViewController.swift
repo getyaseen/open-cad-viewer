@@ -11,10 +11,16 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
     private let homeStack = UIStackView()
     private let recentStack = UIStackView()
     private let statusLabel = UILabel()
-    private let toolsScroll = UIScrollView()
-    private let toolsStack = UIStackView()
+    private let bottomStack = UIStackView()
+    private let subScroll = UIScrollView()
+    private let subStack = UIStackView()
+    private let catBar = UIStackView()
+    private let topBar = UIStackView()
+    private let topBarBox = UIView()
     private let spinner = UIActivityIndicatorView(style: .large)
-    private var toolButtons: [(Int32, UIButton)] = []
+    private var catButtons: [UIButton] = []
+    private var openCat = -1
+    private var fullScreen = false
     private var fileName = "drawing"
     private var exportURL: URL?
 
@@ -87,29 +93,41 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     private func setupLayout() {
-        canvas.translatesAutoresizingMaskIntoConstraints = false
-        home.translatesAutoresizingMaskIntoConstraints = false
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        toolsScroll.translatesAutoresizingMaskIntoConstraints = false
-        spinner.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(canvas)
-        view.addSubview(home)
-        view.addSubview(statusLabel)
-        view.addSubview(toolsScroll)
-        view.addSubview(spinner)
-
+        for v in [canvas, home, bottomStack, spinner, topBarBox] as [UIView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(v)
+        }
         statusLabel.font = .systemFont(ofSize: 13)
         statusLabel.textColor = UIColor(white: 0.88, alpha: 1)
         statusLabel.numberOfLines = 3
         statusLabel.backgroundColor = UIColor(white: 0.12, alpha: 1)
-        statusLabel.layoutMargins = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
 
-        toolsScroll.showsHorizontalScrollIndicator = false
-        toolsScroll.backgroundColor = UIColor(white: 0.1, alpha: 1)
-        toolsStack.axis = .horizontal
-        toolsStack.spacing = 6
-        toolsStack.translatesAutoresizingMaskIntoConstraints = false
-        toolsScroll.addSubview(toolsStack)
+        subScroll.showsHorizontalScrollIndicator = false
+        subScroll.backgroundColor = UIColor(red: 0.10, green: 0.106, blue: 0.118, alpha: 1)
+        subStack.axis = .horizontal
+        subStack.spacing = 8
+        subStack.translatesAutoresizingMaskIntoConstraints = false
+        subScroll.addSubview(subStack)
+        subScroll.isHidden = true
+
+        catBar.axis = .horizontal
+        catBar.distribution = .fillEqually
+        catBar.backgroundColor = UIColor(red: 0.137, green: 0.145, blue: 0.16, alpha: 1)
+
+        bottomStack.axis = .vertical
+        bottomStack.addArrangedSubview(statusLabel)
+        bottomStack.addArrangedSubview(subScroll)
+        bottomStack.addArrangedSubview(catBar)
+
+        // Floating quick bar (save, undo, redo, fit, full screen), like DWG FastView.
+        topBarBox.backgroundColor = UIColor(red: 0.133, green: 0.141, blue: 0.157, alpha: 0.92)
+        topBarBox.layer.cornerRadius = 14
+        topBarBox.layer.borderWidth = 1
+        topBarBox.layer.borderColor = UIColor(white: 1, alpha: 0.2).cgColor
+        topBarBox.isHidden = true
+        topBar.axis = .horizontal
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+        topBarBox.addSubview(topBar)
 
         spinner.color = .white
         spinner.hidesWhenStopped = true
@@ -119,81 +137,140 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
             canvas.topAnchor.constraint(equalTo: g.topAnchor),
             canvas.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             canvas.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            canvas.bottomAnchor.constraint(equalTo: statusLabel.topAnchor),
+            canvas.bottomAnchor.constraint(equalTo: bottomStack.topAnchor),
 
             home.topAnchor.constraint(equalTo: canvas.topAnchor),
             home.leadingAnchor.constraint(equalTo: canvas.leadingAnchor),
             home.trailingAnchor.constraint(equalTo: canvas.trailingAnchor),
             home.bottomAnchor.constraint(equalTo: canvas.bottomAnchor),
 
-            statusLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            statusLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            statusLabel.bottomAnchor.constraint(equalTo: toolsScroll.topAnchor),
+            bottomStack.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bottomStack.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bottomStack.bottomAnchor.constraint(equalTo: g.bottomAnchor),
             statusLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 34),
+            subScroll.heightAnchor.constraint(equalToConstant: 52),
+            catBar.heightAnchor.constraint(equalToConstant: 58),
 
-            toolsScroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            toolsScroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            toolsScroll.bottomAnchor.constraint(equalTo: g.bottomAnchor),
-            toolsScroll.heightAnchor.constraint(equalToConstant: 52),
+            subStack.leadingAnchor.constraint(equalTo: subScroll.contentLayoutGuide.leadingAnchor, constant: 10),
+            subStack.trailingAnchor.constraint(equalTo: subScroll.contentLayoutGuide.trailingAnchor, constant: -10),
+            subStack.topAnchor.constraint(equalTo: subScroll.contentLayoutGuide.topAnchor, constant: 7),
+            subStack.bottomAnchor.constraint(equalTo: subScroll.contentLayoutGuide.bottomAnchor, constant: -7),
+            subStack.heightAnchor.constraint(equalTo: subScroll.frameLayoutGuide.heightAnchor, constant: -14),
 
-            toolsStack.leadingAnchor.constraint(equalTo: toolsScroll.contentLayoutGuide.leadingAnchor, constant: 6),
-            toolsStack.trailingAnchor.constraint(equalTo: toolsScroll.contentLayoutGuide.trailingAnchor, constant: -6),
-            toolsStack.topAnchor.constraint(equalTo: toolsScroll.contentLayoutGuide.topAnchor, constant: 6),
-            toolsStack.bottomAnchor.constraint(equalTo: toolsScroll.contentLayoutGuide.bottomAnchor, constant: -6),
-            toolsStack.heightAnchor.constraint(equalTo: toolsScroll.frameLayoutGuide.heightAnchor, constant: -12),
+            topBarBox.topAnchor.constraint(equalTo: canvas.topAnchor, constant: 10),
+            topBarBox.trailingAnchor.constraint(equalTo: canvas.trailingAnchor, constant: -10),
+            topBar.topAnchor.constraint(equalTo: topBarBox.topAnchor, constant: 2),
+            topBar.bottomAnchor.constraint(equalTo: topBarBox.bottomAnchor, constant: -2),
+            topBar.leadingAnchor.constraint(equalTo: topBarBox.leadingAnchor, constant: 2),
+            topBar.trailingAnchor.constraint(equalTo: topBarBox.trailingAnchor, constant: -2),
 
             spinner.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
             spinner.centerYAnchor.constraint(equalTo: canvas.centerYAnchor),
         ])
     }
 
-    // MARK: tools row
+    // MARK: FastView-style bars
+
+    private struct Tool { let label: String; let id: Int32?; let action: () -> Void }
+    private struct Cat { let label: String; let icon: String; let tools: [Tool] }
+    private var cats: [Cat] = []
 
     private func buildTools() {
-        let tools: [(String, Int32)] = [
-            ("Pan", 0), ("Select", 1), ("Distance", 2), ("Area", 3), ("X,Y", 4), ("Pen", 5), ("Note", 6),
-            ("Line", 7), ("Circle", 8), ("Text", 9), ("Move", 10), ("Copy", 11),
+        func t(_ l: String, _ id: Int32) -> Tool { Tool(label: l, id: id) { [weak self] in self?.selectTool(id) } }
+        func a(_ l: String, _ f: @escaping () -> Void) -> Tool { Tool(label: l, id: nil, action: f) }
+        cats = [
+            Cat(label: "Annotation", icon: "text.bubble", tools: [t("Pen", 5), t("Note", 6), t("Text", 9)]),
+            Cat(label: "Draw", icon: "pencil", tools: [t("Line", 7), t("Circle", 8)]),
+            Cat(label: "Edit", icon: "cursorarrow", tools: [t("Pan", 0), t("Select", 1), t("Move", 10), t("Copy", 11),
+                                                              a("Delete") { [weak self] in self?.core.deleteSelection() }]),
+            Cat(label: "Measure", icon: "ruler", tools: [t("Distance", 2), t("Area", 3), t("X,Y", 4)]),
+            Cat(label: "Layer", icon: "square.3.stack.3d", tools: []),
+            Cat(label: "Layout", icon: "doc.richtext", tools: []),
+            Cat(label: "Tools", icon: "slider.horizontal.3", tools: [
+                a("Find text") { [weak self] in self?.findText() },
+                a("Share image") { [weak self] in self?.shareImage() },
+                a("Share PDF") { [weak self] in self?.sharePDF() },
+                a("Background") { [weak self] in self?.toggleBackground() },
+                a("Recent") { [weak self] in self?.showRecentList() },
+                a("About") { [weak self] in self?.showAbout() },
+            ]),
         ]
-        for (label, id) in tools {
-            var c = UIButton.Configuration.gray()
-            c.title = label
-            let b = UIButton(configuration: c)
-            b.addAction(UIAction { [weak self] _ in self?.selectTool(id) }, for: .touchUpInside)
-            toolButtons.append((id, b))
-            toolsStack.addArrangedSubview(b)
+        for (i, c) in cats.enumerated() {
+            var cfg = UIButton.Configuration.plain()
+            cfg.image = UIImage(systemName: c.icon, withConfiguration: UIImage.SymbolConfiguration(pointSize: 19, weight: .regular))
+            cfg.imagePlacement = .top
+            cfg.imagePadding = 4
+            cfg.attributedTitle = AttributedString(c.label, attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 11)]))
+            cfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 2, bottom: 6, trailing: 2)
+            let b = UIButton(configuration: cfg)
+            b.addAction(UIAction { [weak self] _ in self?.onCategory(i) }, for: .touchUpInside)
+            catButtons.append(b)
+            catBar.addArrangedSubview(b)
         }
-        let sep = UIView()
-        sep.widthAnchor.constraint(equalToConstant: 6).isActive = true
-        toolsStack.addArrangedSubview(sep)
-        let actions: [(String, () -> Void)] = [
-            ("Delete", { [weak self] in self?.core.deleteSelection() }),
-            ("Undo", { [weak self] in self?.core.undo() }),
-            ("Fit", { [weak self] in self?.core.fit() }),
-        ]
-        for (label, f) in actions {
-            var c = UIButton.Configuration.tinted()
-            c.title = label
+        func q(_ icon: String, _ f: @escaping () -> Void) {
+            var c = UIButton.Configuration.plain()
+            c.image = UIImage(systemName: icon, withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .regular))
+            c.baseForegroundColor = .white
             let b = UIButton(configuration: c)
+            b.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 44).isActive = true
             b.addAction(UIAction { _ in f() }, for: .touchUpInside)
-            toolsStack.addArrangedSubview(b)
+            topBar.addArrangedSubview(b)
         }
-        highlightTool(0)
+        q("square.and.arrow.down") { [weak self] in self?.saveDXF() }
+        q("arrow.uturn.backward") { [weak self] in self?.core.undo() }
+        q("arrow.uturn.forward") { [weak self] in self?.core.redo() }
+        q("viewfinder") { [weak self] in self?.core.fit() }
+        q("arrow.up.left.and.arrow.down.right") { [weak self] in self?.setFullScreen(!(self?.fullScreen ?? false)) }
+        refreshBars()
+    }
+
+    private func onCategory(_ i: Int) {
+        guard needDoc() else { return }
+        switch cats[i].label {
+        case "Layer": showLayers(); return
+        case "Layout": showLayouts(); return
+        default: break
+        }
+        openCat = openCat == i ? -1 : i
+        refreshBars()
     }
 
     private func selectTool(_ id: Int32) {
         core.selectTool(t: id)
         canvas.toolChanged()
-        highlightTool(id)
+        refreshBars()
     }
 
-    private func highlightTool(_ id: Int32) {
-        for (tid, b) in toolButtons {
-            var c: UIButton.Configuration = tid == id ? .filled() : .gray()
-            c.title = b.configuration?.title ?? b.title(for: .normal)
-            c.baseForegroundColor = tid == id ? .black : .white
-            if tid == id { c.baseBackgroundColor = accent }
-            b.configuration = c
+    /** Highlights the category holding the active tool and fills the tool row of the open category. */
+    private func refreshBars() {
+        for (i, b) in catButtons.enumerated() {
+            let active = i == openCat || (core.tool != 0 && cats[i].tools.contains { $0.id == core.tool })
+            b.configuration?.baseForegroundColor = active ? accent : dim
         }
+        subStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        guard openCat >= 0, !fullScreen else { subScroll.isHidden = true; return }
+        subScroll.isHidden = false
+        for tool in cats[openCat].tools {
+            let selected = tool.id != nil && tool.id == core.tool
+            var c: UIButton.Configuration = selected ? .filled() : .gray()
+            c.title = tool.label
+            c.cornerStyle = .capsule
+            c.baseBackgroundColor = selected ? accent : UIColor(red: 0.17, green: 0.18, blue: 0.2, alpha: 1)
+            c.baseForegroundColor = selected ? .black : .white
+            let b = UIButton(configuration: c)
+            b.addAction(UIAction { _ in tool.action() }, for: .touchUpInside)
+            subStack.addArrangedSubview(b)
+        }
+    }
+
+    /** Full screen hides the title bar, status line and bars; the floating bar stays to come back. */
+    private func setFullScreen(_ on: Bool) {
+        fullScreen = on
+        navigationController?.setNavigationBarHidden(on, animated: true)
+        statusLabel.isHidden = on
+        catBar.isHidden = on
+        refreshBars()
     }
 
     // MARK: home screen
@@ -480,10 +557,13 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
                 DispatchQueue.main.async {
                     self.spinner.stopAnimating()
                     self.home.isHidden = true
+                    self.topBarBox.isHidden = false
+                    self.openCat = -1
                     self.core.setDocument(d: doc)
                     self.navigationItem.prompt = doc.startLayout?.name
                     self.updateTitle()
                     self.statusLabel.text = self.core.summary()
+                    self.refreshBars()
                 }
             } catch {
                 let msg = (error as NSError).localizedDescription

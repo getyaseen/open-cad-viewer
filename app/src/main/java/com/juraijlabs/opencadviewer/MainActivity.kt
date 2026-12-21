@@ -13,6 +13,7 @@ import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.widget.EditText
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -24,7 +25,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.io.File
 import java.io.FileOutputStream
@@ -63,7 +63,7 @@ class MainActivity : AppCompatActivity() {
         cad.onAskText = { title, cb -> askText(title, cb) }
         cad.onEdited = { updateTitle() }
         findViewById<View>(R.id.openBtn).setOnClickListener { pickFile() }
-        buildTools(findViewById(R.id.tools))
+        buildBars()
         status.text = "Open a DWG or DXF drawing to start"
         findViewById<View>(R.id.recentClear).setOnClickListener { saveRecent(emptyList()); showRecent() }
         showRecent()
@@ -73,6 +73,7 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (fullScreen) { setFullScreen(false); return }
                 if (cad.doc?.modified == true) {
                     MaterialAlertDialogBuilder(this@MainActivity)
                         .setTitle("Unsaved changes")
@@ -98,50 +99,136 @@ class MainActivity : AppCompatActivity() {
 
     private fun pickFile() = openDoc.launch(arrayOf("*/*"))
 
-    private fun buildTools(row: LinearLayout) {
-        val group = MaterialButtonToggleGroup(this).apply {
-            isSingleSelection = true
-            isSelectionRequired = true
-        }
-        val tools = listOf(
-            "Pan" to CadView.Tool.PAN, "Select" to CadView.Tool.SELECT,
-            "Distance" to CadView.Tool.DIST, "Area" to CadView.Tool.AREA, "X,Y" to CadView.Tool.COORD,
-            "Pen" to CadView.Tool.PEN, "Note" to CadView.Tool.NOTE,
-            "Line" to CadView.Tool.LINE, "Circle" to CadView.Tool.CIRCLE, "Text" to CadView.Tool.TEXT,
-            "Move" to CadView.Tool.MOVE, "Copy" to CadView.Tool.COPY
-        )
-        val ids = HashMap<Int, CadView.Tool>()
-        var firstId = 0
-        for ((label, t) in tools) {
-            val b = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle)
-            b.id = View.generateViewId()
-            b.text = label
-            b.isAllCaps = false
-            ids[b.id] = t
-            if (firstId == 0) firstId = b.id
-            group.addView(b)
-        }
-        group.addOnButtonCheckedListener { _, id, checked ->
-            if (checked) ids[id]?.let { cad.tool = it }
-        }
-        group.check(firstId)
-        row.addView(group)
+    // ------------------------------------------------------------ FastView-style bars
 
-        val actions = listOf<Pair<String, () -> Unit>>(
-            "Delete" to { cad.deleteSelection() },
-            "Undo" to { cad.undo() },
-            "Fit" to { cad.fit() }
+    private class Cat(val label: String, val icon: Int, val tools: List<Pair<String, () -> Unit>>, val toolIds: List<CadView.Tool?>)
+
+    private lateinit var cats: List<Cat>
+    private val catViews = ArrayList<View>()
+    private var openCat = -1
+    private var fullScreen = false
+
+    private fun buildBars() {
+        fun tool(t: CadView.Tool): () -> Unit = { selectTool(t) }
+        cats = listOf(
+            Cat("Annotation", R.drawable.ic_cat_annot,
+                listOf("Pen" to tool(CadView.Tool.PEN), "Note" to tool(CadView.Tool.NOTE), "Text" to tool(CadView.Tool.TEXT)),
+                listOf(CadView.Tool.PEN, CadView.Tool.NOTE, CadView.Tool.TEXT)),
+            Cat("Draw", R.drawable.ic_cat_draw,
+                listOf("Line" to tool(CadView.Tool.LINE), "Circle" to tool(CadView.Tool.CIRCLE)),
+                listOf(CadView.Tool.LINE, CadView.Tool.CIRCLE)),
+            Cat("Edit", R.drawable.ic_cat_edit,
+                listOf("Pan" to tool(CadView.Tool.PAN), "Select" to tool(CadView.Tool.SELECT), "Move" to tool(CadView.Tool.MOVE),
+                    "Copy" to tool(CadView.Tool.COPY), "Delete" to { cad.deleteSelection() }),
+                listOf(CadView.Tool.PAN, CadView.Tool.SELECT, CadView.Tool.MOVE, CadView.Tool.COPY, null)),
+            Cat("Measure", R.drawable.ic_cat_measure,
+                listOf("Distance" to tool(CadView.Tool.DIST), "Area" to tool(CadView.Tool.AREA), "X,Y" to tool(CadView.Tool.COORD)),
+                listOf(CadView.Tool.DIST, CadView.Tool.AREA, CadView.Tool.COORD)),
+            Cat("Layer", R.drawable.ic_cat_layer, emptyList(), emptyList()),
+            Cat("Layout", R.drawable.ic_cat_layout, emptyList(), emptyList()),
+            Cat("Tools", R.drawable.ic_cat_tools,
+                listOf("Find text" to { findText() }, "Share image" to { shareImage() }, "Share PDF" to { sharePdf() },
+                    "Background" to { cad.darkBg = !cad.darkBg }, "Recent" to { showRecentDialog() }, "About" to { showAbout() }),
+                listOf(null, null, null, null, null, null)),
         )
-        for ((label, action) in actions) {
-            val b = MaterialButton(this)
-            b.text = label
-            b.isAllCaps = false
-            val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-            lp.marginStart = (8 * resources.displayMetrics.density).toInt()
-            b.layoutParams = lp
-            b.setOnClickListener { action() }
-            row.addView(b)
+        val row = findViewById<LinearLayout>(R.id.catRow)
+        val dpx = resources.displayMetrics.density
+        for ((i, c) in cats.withIndex()) {
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = android.view.Gravity.CENTER
+                setPadding((4 * dpx).toInt(), (6 * dpx).toInt(), (4 * dpx).toInt(), (6 * dpx).toInt())
+                minimumWidth = (64 * dpx).toInt()
+                val tv = android.util.TypedValue()
+                theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, tv, true)
+                setBackgroundResource(tv.resourceId)
+                setOnClickListener { onCategory(i) }
+            }
+            val icon = ImageView(this).apply {
+                setImageResource(c.icon)
+                layoutParams = LinearLayout.LayoutParams((24 * dpx).toInt(), (24 * dpx).toInt())
+            }
+            val label = TextView(this).apply {
+                text = c.label
+                textSize = 11f
+                setPadding(0, (3 * dpx).toInt(), 0, 0)
+            }
+            item.addView(icon)
+            item.addView(label)
+            row.addView(item, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            catViews.add(item)
         }
+        findViewById<View>(R.id.qSave).setOnClickListener { saveCurrent() }
+        findViewById<View>(R.id.qUndo).setOnClickListener { cad.undo() }
+        findViewById<View>(R.id.qRedo).setOnClickListener { cad.redo() }
+        findViewById<View>(R.id.qFit).setOnClickListener { cad.fit() }
+        findViewById<View>(R.id.qFull).setOnClickListener { setFullScreen(!fullScreen) }
+        refreshBars()
+    }
+
+    private fun onCategory(i: Int) {
+        if (cad.doc == null) { toastNoDoc(); return }
+        when (cats[i].label) {
+            "Layer" -> { showLayers(); return }
+            "Layout" -> { showLayouts(); return }
+        }
+        openCat = if (openCat == i) -1 else i
+        refreshBars()
+    }
+
+    private fun selectTool(t: CadView.Tool) {
+        cad.tool = t
+        refreshBars()
+    }
+
+    /** Highlights the category holding the active tool and rebuilds the open tool row. */
+    private fun refreshBars() {
+        val accent = 0xFF4FC3F7.toInt()
+        val dim = 0xFFB0BEC5.toInt()
+        for ((i, v) in catViews.withIndex()) {
+            val active = i == openCat || cats[i].toolIds.contains(cad.tool) && cad.tool != CadView.Tool.PAN
+            val g = v as LinearLayout
+            (g.getChildAt(0) as ImageView).setColorFilter(if (active) accent else 0xFFFFFFFF.toInt())
+            (g.getChildAt(1) as TextView).setTextColor(if (active) accent else dim)
+        }
+        val sub = findViewById<View>(R.id.subScroll)
+        val subRow = findViewById<LinearLayout>(R.id.subRow)
+        subRow.removeAllViews()
+        if (openCat < 0 || fullScreen) { sub.visibility = View.GONE; return }
+        sub.visibility = View.VISIBLE
+        val c = cats[openCat]
+        val dpx = resources.displayMetrics.density
+        for ((k, pair) in c.tools.withIndex()) {
+            val tid = c.toolIds.getOrNull(k)
+            val b = TextView(this).apply {
+                text = pair.first
+                textSize = 14f
+                setPadding((16 * dpx).toInt(), (9 * dpx).toInt(), (16 * dpx).toInt(), (9 * dpx).toInt())
+                setBackgroundResource(R.drawable.bg_pill)
+                isSelected = tid != null && tid == cad.tool
+                setTextColor(if (isSelected) 0xFF00222E.toInt() else 0xFFFFFFFF.toInt())
+                setOnClickListener { pair.second() }
+            }
+            val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            lp.marginEnd = (8 * dpx).toInt()
+            subRow.addView(b, lp)
+        }
+    }
+
+    /** Full screen: hide the title bar, status line and bars; the floating bar stays to come back. */
+    private fun setFullScreen(on: Boolean) {
+        fullScreen = on
+        val vis = if (on) View.GONE else View.VISIBLE
+        toolbar.visibility = vis
+        status.visibility = vis
+        findViewById<View>(R.id.catScroll).visibility = vis
+        refreshBars()
+    }
+
+    private fun saveCurrent() {
+        val d = cad.doc ?: run { toastNoDoc(); return }
+        if (d.readOnlyReason != null) { status.text = d.readOnlyReason; return }
+        saveDoc.launch(baseName() + ".dxf")
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -236,6 +323,9 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 setBusy(false)
                 empty.visibility = View.GONE
+                findViewById<View>(R.id.topBar).visibility = View.VISIBLE
+                openCat = -1
+                refreshBars()
                 cad.setDocument(doc)
                 toolbar.subtitle = doc.startLayout?.name
                 updateTitle()

@@ -132,6 +132,25 @@
                 </LinearLayout>
             </ScrollView>
 
+            <!-- Floating quick bar (like DWG FastView): save, undo, redo, fit, full screen -->
+            <LinearLayout
+                android:id="@+id/topBar"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|end"
+                android:layout_margin="10dp"
+                android:background="@drawable/bg_floating_bar"
+                android:orientation="horizontal"
+                android:padding="2dp"
+                android:visibility="gone">
+
+                <ImageButton android:id="@+id/qSave" style="@style/QuickButton" android:contentDescription="Save as DXF" android:src="@drawable/ic_save" />
+                <ImageButton android:id="@+id/qUndo" style="@style/QuickButton" android:contentDescription="Undo" android:src="@drawable/ic_undo" />
+                <ImageButton android:id="@+id/qRedo" style="@style/QuickButton" android:contentDescription="Redo" android:src="@drawable/ic_redo" />
+                <ImageButton android:id="@+id/qFit" style="@style/QuickButton" android:contentDescription="Fit to screen" android:src="@drawable/ic_fit" />
+                <ImageButton android:id="@+id/qFull" style="@style/QuickButton" android:contentDescription="Full screen" android:src="@drawable/ic_fullscreen" />
+            </LinearLayout>
+
             <ProgressBar
                 android:id="@+id/progress"
                 android:layout_width="wrap_content"
@@ -150,19 +169,43 @@
             android:textColor="#E0E0E0"
             android:textSize="13sp" />
 
+        <!-- Tools of the chosen category (shown above the category bar) -->
         <HorizontalScrollView
+            android:id="@+id/subScroll"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:background="#1A1A1A"
-            android:scrollbars="none">
+            android:background="#1A1B1E"
+            android:scrollbars="none"
+            android:visibility="gone">
 
             <LinearLayout
-                android:id="@+id/tools"
+                android:id="@+id/subRow"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:padding="6dp" />
+                android:paddingStart="8dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="8dp"
+                android:paddingBottom="6dp" />
+        </HorizontalScrollView>
+
+        <!-- Category bar: icon + label, like DWG FastView -->
+        <HorizontalScrollView
+            android:id="@+id/catScroll"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="#232529"
+            android:fillViewport="true"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:id="@+id/catRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp" />
         </HorizontalScrollView>
     </LinearLayout>
 

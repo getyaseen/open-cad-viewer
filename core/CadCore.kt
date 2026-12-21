@@ -136,7 +136,7 @@ class CadCore(private val dp: Float) {
         doc = d
         // Open on the layout sheet when the drawing was saved that way (like AutoCAD and DWG FastView).
         layoutCur = d.startLayout
-        selection.clear(); undoStack.clear(); pts.clear(); stroke = null; loupe = null
+        selection.clear(); undoStack.clear(); redoStack.clear(); pts.clear(); stroke = null; loupe = null
         rebuild()
         if (width > 0) fit() else needFit = true
     }
@@ -559,8 +559,11 @@ class CadCore(private val dp: Float) {
         return found
     }
 
+    private val redoStack = ArrayList<ArrayList<Entity>>()
+
     private fun pushUndo() {
         val d = doc ?: return
+        redoStack.clear()
         undoStack.add(ArrayList(d.entities))
         if (undoStack.size > 20) undoStack.removeAt(0)
     }
@@ -582,10 +585,21 @@ class CadCore(private val dp: Float) {
     fun undo() {
         val d = doc ?: return
         if (undoStack.isEmpty()) { status("Nothing to undo"); return }
+        redoStack.add(ArrayList(d.entities))
         d.entities = undoStack.removeAt(undoStack.size - 1)
         selection.clear(); pts.clear()
         edited()
         status("Undone")
+    }
+
+    fun redo() {
+        val d = doc ?: return
+        if (redoStack.isEmpty()) { status("Nothing to redo"); return }
+        undoStack.add(ArrayList(d.entities))
+        d.entities = redoStack.removeAt(redoStack.size - 1)
+        selection.clear(); pts.clear()
+        edited()
+        status("Redone")
     }
 
     fun deleteSelection() {
