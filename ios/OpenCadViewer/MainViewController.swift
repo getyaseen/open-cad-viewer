@@ -45,7 +45,13 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
 
         core.onStatus = { [weak self] s in self?.statusLabel.text = s }
         core.onEdited = { [weak self] in self?.updateTitle() }
-        core.onAskText = { [weak self] title, cb in self?.askText(title: title, button: "Add") { cb($0) } }
+        core.onAskText = { [weak self] title, cb in
+            let numeric = title.hasPrefix("Rotate") || title.hasPrefix("Scale")
+            self?.askText(title: title, button: (numeric || title.hasPrefix("Arrow")) ? "OK" : "Add", numeric: numeric) { cb($0) }
+        }
+        let defaults = UserDefaults.standard
+        core.showUnit = defaults.string(forKey: "showUnit") ?? ""
+        if defaults.object(forKey: "decimals") != nil { core.decimals = Int32(defaults.integer(forKey: "decimals")) }
         statusLabel.text = "Open a DWG or DXF drawing to start"
     }
 
@@ -179,11 +185,19 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         func t(_ l: String, _ id: Int32) -> Tool { Tool(label: l, id: id) { [weak self] in self?.selectTool(id) } }
         func a(_ l: String, _ f: @escaping () -> Void) -> Tool { Tool(label: l, id: nil, action: f) }
         cats = [
-            Cat(label: "Annotation", icon: "text.bubble", tools: [t("Pen", 5), t("Note", 6), t("Text", 9)]),
-            Cat(label: "Draw", icon: "pencil", tools: [t("Line", 7), t("Circle", 8)]),
+            Cat(label: "Annotation", icon: "text.bubble", tools: [t("Pen", 5), t("Note", 6), t("Text", 9), t("Rectangle", 17),
+                                                                   t("Cloud", 18), t("Arrow", 19),
+                                                                   a("Colour") { [weak self] in self?.pickColor(title: "Markup colour") { self?.core.markupColor = $0 } }]),
+            Cat(label: "Draw", icon: "pencil", tools: [t("Line", 7), t("Circle", 8), t("Dimension", 20)]),
             Cat(label: "Edit", icon: "cursorarrow", tools: [t("Pan", 0), t("Select", 1), t("Move", 10), t("Copy", 11),
+                                                              t("Rotate", 15), t("Scale", 16),
+                                                              a("Colour") { [weak self] in self?.pickColor(title: "Colour of selected objects") { self?.core.setSelectionColor(aci: $0) } },
                                                               a("Delete") { [weak self] in self?.core.deleteSelection() }]),
-            Cat(label: "Measure", icon: "ruler", tools: [t("Distance", 2), t("Area", 3), t("X,Y", 4)]),
+            Cat(label: "Measure", icon: "ruler", tools: [t("Distance", 2), t("Area", 3), t("Angle", 12), t("Radius", 13),
+                                                          t("Length", 14), t("X,Y", 4),
+                                                          a("Results") { [weak self] in self?.showRecords() },
+                                                          a("Clear") { [weak self] in self?.core.clearMarks() },
+                                                          a("Units") { [weak self] in self?.showUnits() }]),
             Cat(label: "Layer", icon: "square.3.stack.3d", tools: []),
             Cat(label: "Layout", icon: "doc.richtext", tools: []),
             Cat(label: "Tools", icon: "slider.horizontal.3", tools: [
@@ -749,11 +763,131 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         do { try png.write(to: url); share(url) } catch { statusLabel.text = error.localizedDescription }
     }
 
+    // PDF settings like DWG FastView: paper size, orientation, colour and what to print.
+    private let paperSizes: [(String, CGSize)] = [("A4", CGSize(width: 595, height: 842)), ("A3", CGSize(width: 842, height: 1191)),
+                                                  ("A2", CGSize(width: 1191, height: 1684)), ("A1", CGSize(width: 1684, height: 2384)),
+                                                  ("Letter", CGSize(width: 612, height: 792))]
+    private var pdfPaper = 0
+    private var pdfOrient = 0 // 0 auto, 1 portrait, 2 landscape
+    private var pdfMono = false
+    private var pdfWhole = true
+
     private func sharePDF() {
         guard needDoc() else { return }
+        let orient = ["Automatic", "Portrait", "Landscape"]
+        let msg = "Paper \(paperSizes[pdfPaper].0) • \(orient[pdfOrient]) • \(pdfMono ? "Black and white" : "Colour") • \(pdfWhole ? "Whole drawing" : "What is on screen")"
+        let a = UIAlertController(title: "Export PDF", message: msg, preferredStyle: .actionSheet)
+        a.addAction(UIAlertAction(title: "Share PDF", style: .default) { [weak self] _ in self?.writePDF() })
+        a.addAction(UIAlertAction(title: "Paper size…", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.choose(title: "Paper size", options: self.paperSizes.map { $0.0 }) { self.pdfPaper = $0; self.sharePDF() }
+        })
+        a.addAction(UIAlertAction(title: "Orientation…", style: .default) { [weak self] _ in
+            self?.choose(title: "Orientation", options: orient) { self?.pdfOrient = $0; self?.sharePDF() }
+        })
+        a.addAction(UIAlertAction(title: pdfMono ? "Print in colour" : "Print in black and white", style: .default) { [weak self] _ in
+            self?.pdfMono.toggle(); self?.sharePDF()
+        })
+        a.addAction(UIAlertAction(title: pdfWhole ? "Print what is on screen" : "Print the whole drawing", style: .default) { [weak self] _ in
+            self?.pdfWhole.toggle(); self?.sharePDF()
+        })
+        a.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        anchor(a)
+        present(a, animated: true)
+    }
+
+    private func writePDF() {
         let base = (fileName as NSString).deletingPathExtension
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(base + ".pdf")
-        do { try canvas.exportPDF(to: url); share(url) } catch { statusLabel.text = error.localizedDescription }
+        let land: Bool? = pdfOrient == 0 ? nil : pdfOrient == 2
+        do {
+            try canvas.exportPDF(to: url, paper: paperSizes[pdfPaper].1, landscape: land, mono: pdfMono, whole: pdfWhole)
+            share(url)
+        } catch { statusLabel.text = error.localizedDescription }
+    }
+
+    /// Action sheets on iPad need an anchor.
+    private func anchor(_ a: UIAlertController) {
+        a.popoverPresentationController?.sourceView = view
+        a.popoverPresentationController?.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.maxY - 80, width: 1, height: 1)
+    }
+
+    private func choose(title: String, options: [String], _ done: @escaping (Int) -> Void) {
+        let a = UIAlertController(title: title, message: nil, preferredStyle: .actionSheet)
+        for (i, o) in options.enumerated() {
+            a.addAction(UIAlertAction(title: o, style: .default) { _ in done(i) })
+        }
+        a.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        anchor(a)
+        present(a, animated: true)
+    }
+
+    private let colorChoices: [(String, Int32)] = [("Red", 1), ("Yellow", 2), ("Green", 3), ("Cyan", 4), ("Blue", 5), ("Magenta", 6),
+                                                   ("White / black", 7), ("Grey", 8), ("Orange", 30), ("ByLayer", 256)]
+
+    private func pickColor(title: String, _ done: @escaping (Int32) -> Void) {
+        guard needDoc() else { return }
+        choose(title: title, options: colorChoices.map { $0.0 }) { [weak self] i in
+            guard let self = self else { return }
+            done(self.colorChoices[i].1)
+            self.canvas.setNeedsDisplay()
+        }
+    }
+
+    /// Measurement results so far, with copy.
+    private func showRecords() {
+        let list = core.recordList()
+        if list.isEmpty { statusLabel.text = "No measurements yet"; return }
+        let text = list.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+        let a = UIAlertController(title: "Measurements (\(list.count))", message: text, preferredStyle: .alert)
+        a.addAction(UIAlertAction(title: "Copy", style: .default) { [weak self] _ in
+            UIPasteboard.general.string = text
+            self?.statusLabel.text = "Measurements copied"
+        })
+        a.addAction(UIAlertAction(title: "Clear", style: .destructive) { [weak self] _ in
+            self?.core.clearRecords(); self?.core.clearMarks()
+        })
+        a.addAction(UIAlertAction(title: "Close", style: .cancel))
+        present(a, animated: true)
+    }
+
+    private let unitKeys = ["", "mm", "cm", "m", "in", "ft"]
+
+    /// Measurement units and decimals; for drawings saved without a unit, the unit to assume.
+    private func showUnits() {
+        guard needDoc() else { return }
+        let saved = core.doc?.unitName ?? ""
+        let shown = core.showUnit.isEmpty ? "drawing's own (\(core.drawingUnit().isEmpty ? "none" : core.drawingUnit()))" : core.showUnit
+        let msg = "Drawing unit: \(saved.isEmpty ? "not saved in the file" : saved)\nShowing: \(shown) • \(core.decimals) decimals"
+        let a = UIAlertController(title: "Measurement units", message: msg, preferredStyle: .actionSheet)
+        a.addAction(UIAlertAction(title: "Show measurements in…", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.choose(title: "Show measurements in", options: self.unitKeys.map { $0.isEmpty ? "Drawing's own" : $0 }) { i in
+                self.core.showUnit = self.unitKeys[i]
+                UserDefaults.standard.set(self.core.showUnit, forKey: "showUnit")
+                self.showUnits()
+            }
+        })
+        if saved.isEmpty {
+            a.addAction(UIAlertAction(title: "Treat this drawing as…", style: .default) { [weak self] _ in
+                guard let self = self else { return }
+                self.choose(title: "This drawing has no unit saved. Treat it as", options: self.unitKeys.map { $0.isEmpty ? "No unit" : $0 }) { i in
+                    self.core.assumeUnit = self.unitKeys[i]
+                    self.showUnits()
+                }
+            })
+        }
+        a.addAction(UIAlertAction(title: "Decimal places…", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.choose(title: "Decimal places", options: (0...6).map { String($0) }) { i in
+                self.core.decimals = Int32(i)
+                UserDefaults.standard.set(i, forKey: "decimals")
+                self.showUnits()
+            }
+        })
+        a.addAction(UIAlertAction(title: "Done", style: .cancel))
+        anchor(a)
+        present(a, animated: true)
     }
 
     private func showAbout() {
@@ -767,9 +901,12 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
 
     // MARK: dialogs
 
-    private func askText(title: String, button: String, _ done: @escaping (String) -> Void) {
+    private func askText(title: String, button: String, numeric: Bool = false, _ done: @escaping (String) -> Void) {
         let a = UIAlertController(title: title, message: nil, preferredStyle: .alert)
-        a.addTextField { $0.placeholder = "Type here" }
+        a.addTextField { f in
+            f.placeholder = numeric ? "Number" : "Type here"
+            if numeric { f.keyboardType = .numbersAndPunctuation }
+        }
         a.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         a.addAction(UIAlertAction(title: button, style: .default) { _ in done(a.textFields?.first?.text ?? "") })
         present(a, animated: true)

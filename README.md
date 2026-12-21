@@ -4,21 +4,22 @@ An Android app for opening AutoCAD **DWG** and **DXF** drawings on your phone: v
 
 Designed by **MUHAMMED JURAIJ** · Juraij Labs
 
-## Features (v1.0)
+## Features (v1.4)
+
+Android and iPhone/iPad share one engine (`core/`), so both apps behave the same.
 
 - **Open** DWG (via GNU LibreDWG) and ASCII DXF, from the file picker or straight from WhatsApp, Gmail and file managers
-- **View**: pinch zoom, pan, double-tap zoom, fit to screen, dark/light background, layers on/off
-- Draws lines, arcs, circles, polylines (with curved segments), blocks (nested, arrays, mirrored), dimensions, text, MTEXT, ellipses, splines, leaders, solid and patterned hatches, and dashed/dotted line types
-- **Layouts**: switch between Model and each paper-space layout; viewports show the model at their scale
+- **View**: pinch zoom, pan, double-tap zoom, fit to screen, full screen, dark/light background, layers on/off
+- Draws lines, arcs, circles, polylines (with curved segments), blocks (nested, arrays, mirrored), dimensions, text, MTEXT, ellipses, splines, leaders, solid and patterned hatches, wipeouts, transparency and dashed/dotted line types
+- **Layouts**: opens on the layout the drawing was saved on (like AutoCAD and DWG FastView); viewports show the model at their scale; measuring inside a viewport gives model units
 - **Find text** anywhere in the drawing
 - **Magnifier**: press and hold in measure/draw tools to place points exactly
-- **Measure**: distance (with ΔX, ΔY, angle), area and perimeter (shows m² for mm/cm/ft drawings), point X,Y. Snaps to ends, corners and centres
-- **Markup**: freehand pen and notes, in red on a `MARKUP` layer
-- **Edit**: select, move, copy, delete, draw line/circle/text, undo
+- **Measure**: distance, area and perimeter, angle, radius/diameter/arc length, object length (and area of closed shapes), X,Y. Results stay on the drawing; a results list can be copied; choice of units and decimals
+- **Markup**: pen, notes, rectangles, revision clouds, arrows with notes, in a chosen colour on a `MARKUP` layer
+- **Draw**: line, circle, text, aligned dimensions (on a `DIMENSIONS` layer)
+- **Edit**: select, move, copy, rotate, scale, change colour, delete, undo and redo
 - **Save** as DXF (same AutoCAD version as the original; everything the app doesn't understand is kept untouched)
-- **Share** the current view as PNG or PDF
-
-Not yet: AutoCAD SHX fonts (the phone's font is used), MULTILEADER, 3D meshes, rotated viewports, saving back to DWG.
+- **Share** the view as PNG, or as PDF with paper size (A4–A1, Letter), orientation, colour or black and white, whole drawing or current view
 
 ## Building
 

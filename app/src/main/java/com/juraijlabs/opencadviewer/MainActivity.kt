@@ -60,6 +60,10 @@ class MainActivity : AppCompatActivity() {
         status = findViewById(R.id.status)
 
         cad.onStatus = { status.text = it }
+        getPreferences(MODE_PRIVATE).let {
+            cad.core.showUnit = it.getString("showUnit", "") ?: ""
+            cad.core.decimals = it.getInt("decimals", 3)
+        }
         cad.onAskText = { title, cb -> askText(title, cb) }
         cad.onEdited = { updateTitle() }
         findViewById<View>(R.id.openBtn).setOnClickListener { pickFile() }
@@ -101,7 +105,7 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------ FastView-style bars
 
-    private class Cat(val label: String, val icon: Int, val tools: List<Pair<String, () -> Unit>>, val toolIds: List<CadView.Tool?>)
+    private class Cat(val label: String, val icon: Int, val tools: List<Pair<String, () -> Unit>>, val toolIds: List<Int?>)
 
     private lateinit var cats: List<Cat>
     private val catViews = ArrayList<View>()
@@ -109,21 +113,27 @@ class MainActivity : AppCompatActivity() {
     private var fullScreen = false
 
     private fun buildBars() {
-        fun tool(t: CadView.Tool): () -> Unit = { selectTool(t) }
+        fun tool(t: Int): () -> Unit = { selectTool(t) }
+        val C = CadCore
         cats = listOf(
             Cat("Annotation", R.drawable.ic_cat_annot,
-                listOf("Pen" to tool(CadView.Tool.PEN), "Note" to tool(CadView.Tool.NOTE), "Text" to tool(CadView.Tool.TEXT)),
-                listOf(CadView.Tool.PEN, CadView.Tool.NOTE, CadView.Tool.TEXT)),
+                listOf("Pen" to tool(C.PEN), "Note" to tool(C.NOTE), "Text" to tool(C.TEXT), "Rectangle" to tool(C.RECT),
+                    "Cloud" to tool(C.CLOUD), "Arrow" to tool(C.ARROW), "Colour" to { pickColor("Markup colour") { cad.core.markupColor = it } }),
+                listOf(C.PEN, C.NOTE, C.TEXT, C.RECT, C.CLOUD, C.ARROW, null)),
             Cat("Draw", R.drawable.ic_cat_draw,
-                listOf("Line" to tool(CadView.Tool.LINE), "Circle" to tool(CadView.Tool.CIRCLE)),
-                listOf(CadView.Tool.LINE, CadView.Tool.CIRCLE)),
+                listOf("Line" to tool(C.LINE), "Circle" to tool(C.CIRCLE), "Dimension" to tool(C.DIM)),
+                listOf(C.LINE, C.CIRCLE, C.DIM)),
             Cat("Edit", R.drawable.ic_cat_edit,
-                listOf("Pan" to tool(CadView.Tool.PAN), "Select" to tool(CadView.Tool.SELECT), "Move" to tool(CadView.Tool.MOVE),
-                    "Copy" to tool(CadView.Tool.COPY), "Delete" to { cad.deleteSelection() }),
-                listOf(CadView.Tool.PAN, CadView.Tool.SELECT, CadView.Tool.MOVE, CadView.Tool.COPY, null)),
+                listOf("Pan" to tool(C.PAN), "Select" to tool(C.SELECT), "Move" to tool(C.MOVE), "Copy" to tool(C.COPY),
+                    "Rotate" to tool(C.ROTATE), "Scale" to tool(C.SCALE),
+                    "Colour" to { pickColor("Colour of selected objects") { cad.core.setSelectionColor(it) } },
+                    "Delete" to { cad.deleteSelection() }),
+                listOf(C.PAN, C.SELECT, C.MOVE, C.COPY, C.ROTATE, C.SCALE, null, null)),
             Cat("Measure", R.drawable.ic_cat_measure,
-                listOf("Distance" to tool(CadView.Tool.DIST), "Area" to tool(CadView.Tool.AREA), "X,Y" to tool(CadView.Tool.COORD)),
-                listOf(CadView.Tool.DIST, CadView.Tool.AREA, CadView.Tool.COORD)),
+                listOf("Distance" to tool(C.DIST), "Area" to tool(C.AREA), "Angle" to tool(C.ANGLE), "Radius" to tool(C.RADIUS),
+                    "Length" to tool(C.LENGTH), "X,Y" to tool(C.COORD), "Results" to { showRecords() },
+                    "Clear" to { cad.core.clearMarks() }, "Units" to { showUnits() }),
+                listOf(C.DIST, C.AREA, C.ANGLE, C.RADIUS, C.LENGTH, C.COORD, null, null, null)),
             Cat("Layer", R.drawable.ic_cat_layer, emptyList(), emptyList()),
             Cat("Layout", R.drawable.ic_cat_layout, emptyList(), emptyList()),
             Cat("Tools", R.drawable.ic_cat_tools,
@@ -176,7 +186,7 @@ class MainActivity : AppCompatActivity() {
         refreshBars()
     }
 
-    private fun selectTool(t: CadView.Tool) {
+    private fun selectTool(t: Int) {
         cad.tool = t
         refreshBars()
     }
@@ -186,7 +196,7 @@ class MainActivity : AppCompatActivity() {
         val accent = 0xFF4FC3F7.toInt()
         val dim = 0xFFB0BEC5.toInt()
         for ((i, v) in catViews.withIndex()) {
-            val active = i == openCat || cats[i].toolIds.contains(cad.tool) && cad.tool != CadView.Tool.PAN
+            val active = i == openCat || cats[i].toolIds.contains(cad.tool) && cad.tool != CadCore.PAN
             val g = v as LinearLayout
             (g.getChildAt(0) as ImageView).setColorFilter(if (active) accent else 0xFFFFFFFF.toInt())
             (g.getChildAt(1) as TextView).setTextColor(if (active) accent else dim)
@@ -399,11 +409,118 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val paperSizes = listOf("A4" to Pair(595, 842), "A3" to Pair(842, 1191), "A2" to Pair(1191, 1684),
+        "A1" to Pair(1684, 2384), "Letter" to Pair(612, 792))
+    private var pdfPaper = 0
+    private var pdfOrient = 0 // 0 = auto, 1 = portrait, 2 = landscape
+    private var pdfMono = false
+    private var pdfWhole = true
+
+    /** PDF settings like DWG FastView: paper size, orientation, colour, and what to print. */
     private fun sharePdf() {
         if (cad.doc == null) { toastNoDoc(); return }
-        val f = File(shareDir(), baseName() + ".pdf")
-        FileOutputStream(f).use { cad.exportPdf(it) }
-        shareFile(f, "application/pdf")
+        val dpx = resources.displayMetrics.density
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((22 * dpx).toInt(), (8 * dpx).toInt(), (22 * dpx).toInt(), 0)
+        }
+        fun spinner(label: String, items: List<String>, sel: Int, set: (Int) -> Unit) {
+            box.addView(TextView(this).apply { text = label; textSize = 13f; setPadding(0, (10 * dpx).toInt(), 0, 0) })
+            val sp = android.widget.Spinner(this)
+            sp.adapter = android.widget.ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, items)
+            sp.setSelection(sel)
+            sp.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: android.widget.AdapterView<*>?, v: View?, pos: Int, id: Long) = set(pos)
+                override fun onNothingSelected(p: android.widget.AdapterView<*>?) {}
+            }
+            box.addView(sp)
+        }
+        spinner("Paper size", paperSizes.map { it.first }, pdfPaper) { pdfPaper = it }
+        spinner("Orientation", listOf("Automatic", "Portrait", "Landscape"), pdfOrient) { pdfOrient = it }
+        spinner("Colour", listOf("Colour", "Black and white"), if (pdfMono) 1 else 0) { pdfMono = it == 1 }
+        spinner("Print", listOf("Whole drawing / sheet", "What is on screen"), if (pdfWhole) 0 else 1) { pdfWhole = it == 0 }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Export PDF")
+            .setView(box)
+            .setPositiveButton("Share") { _, _ ->
+                val f = File(shareDir(), baseName() + ".pdf")
+                FileOutputStream(f).use {
+                    cad.exportPdf(it, paperSizes[pdfPaper].second, when (pdfOrient) { 1 -> false; 2 -> true; else -> null }, pdfMono, pdfWhole)
+                }
+                shareFile(f, "application/pdf")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun pickColor(title: String, cb: (Int) -> Unit) {
+        val list = CadCore.COLORS
+        MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setItems(list.map { it.first }.toTypedArray()) { _, w -> cb(list[w].second) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Measurement results so far, with copy (DWG FastView keeps a record of results too). */
+    private fun showRecords() {
+        val list = cad.core.recordList()
+        if (list.isEmpty()) { status.text = "No measurements yet"; return }
+        val text = list.withIndex().joinToString("\n") { "${it.index + 1}. ${it.value}" }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Measurements (${list.size})")
+            .setMessage(text)
+            .setPositiveButton("Copy") { _, _ ->
+                val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Measurements", text))
+                status.text = "Measurements copied"
+            }
+            .setNeutralButton("Clear") { _, _ -> cad.core.clearRecords(); cad.core.clearMarks() }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    /** Measurement units and decimals; for drawings saved without a unit, the unit to assume. */
+    private fun showUnits() {
+        val core = cad.core
+        val units = listOf("") + CadCore.UNIT_MM.keys
+        val names = units.map { if (it.isEmpty()) "Drawing's own" else it }
+        val dpx = resources.displayMetrics.density
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((22 * dpx).toInt(), (8 * dpx).toInt(), (22 * dpx).toInt(), 0)
+        }
+        var show = units.indexOf(core.showUnit).coerceAtLeast(0)
+        var assume = units.indexOf(core.assumeUnit).coerceAtLeast(0)
+        var dec = core.decimals
+        fun spinner(label: String, items: List<String>, sel: Int, set: (Int) -> Unit) {
+            box.addView(TextView(this).apply { text = label; textSize = 13f; setPadding(0, (10 * dpx).toInt(), 0, 0) })
+            val sp = android.widget.Spinner(this)
+            sp.adapter = android.widget.ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, items)
+            sp.setSelection(sel)
+            sp.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: android.widget.AdapterView<*>?, v: View?, pos: Int, id: Long) = set(pos)
+                override fun onNothingSelected(p: android.widget.AdapterView<*>?) {}
+            }
+            box.addView(sp)
+        }
+        val saved = cad.doc?.unitName?.ifEmpty { null }
+        spinner("Show measurements in", names, show) { show = it }
+        if (saved == null) spinner("This drawing has no unit saved. Treat it as", listOf("No unit") + CadCore.UNIT_MM.keys, assume) { assume = it }
+        else box.addView(TextView(this).apply { text = "Drawing unit: $saved"; textSize = 13f; setPadding(0, (10 * dpx).toInt(), 0, 0) })
+        spinner("Decimal places", (0..6).map { it.toString() }, dec) { dec = it }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Measurement units")
+            .setView(box)
+            .setPositiveButton("OK") { _, _ ->
+                core.assumeUnit = units[assume]
+                core.decimals = dec
+                core.showUnit = units[show]
+                getPreferences(MODE_PRIVATE).edit().putString("showUnit", core.showUnit).putInt("decimals", dec).apply()
+                status.text = "Measurements in ${core.showUnit.ifEmpty { core.drawingUnit().ifEmpty { "drawing units" } }}, $dec decimals"
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun showLayers() {
@@ -422,12 +539,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun askText(title: String, cb: (String) -> Unit) {
         val pad = (20 * resources.displayMetrics.density).toInt()
-        val input = EditText(this).apply { hint = "Type here" }
+        val numeric = title.startsWith("Rotate") || title.startsWith("Scale")
+        val input = EditText(this).apply {
+            hint = if (numeric) "Number" else "Type here"
+            if (numeric) inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
+        }
         val box = FrameLayout(this).apply { setPadding(pad, pad / 2, pad, 0); addView(input) }
         MaterialAlertDialogBuilder(this)
             .setTitle(title)
             .setView(box)
-            .setPositiveButton(if (title.startsWith("Find")) "Find" else "Add") { _, _ -> cb(input.text.toString()) }
+            .setPositiveButton(when { title.startsWith("Find") -> "Find"; numeric || title.startsWith("Arrow") -> "OK"; else -> "Add" }) { _, _ -> cb(input.text.toString()) }
             .setNegativeButton("Cancel", null)
             .show()
     }
@@ -617,11 +738,11 @@ class MainActivity : AppCompatActivity() {
             val found = cad.findText(query)
             when (found.size) {
                 0 -> { status.text = "No text found for \"$query\"" }
-                1 -> cad.showFound(found[0].first, found[0].second)
+                1 -> cad.showFound(found[0])
                 else -> MaterialAlertDialogBuilder(this)
                     .setTitle("${found.size}${if (found.size >= 200) "+" else ""} matches")
-                    .setItems(found.map { it.second.lines.joinToString(" ").take(70) }.toTypedArray()) { _, w ->
-                        cad.showFound(found[w].first, found[w].second)
+                    .setItems(found.map { it.label }.toTypedArray()) { _, w ->
+                        cad.showFound(found[w])
                     }
                     .setNegativeButton("Close", null)
                     .show()

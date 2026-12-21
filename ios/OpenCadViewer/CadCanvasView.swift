@@ -180,6 +180,28 @@ final class CGPainter: NSObject, Painter {
             ctx.strokePath()
         }
     }
+
+    func label(x: Float, y: Float, text: String, color: Int32, bg: Int32, size: Float) {
+        let font = UIFont.systemFont(ofSize: CGFloat(size), weight: .medium)
+        let lines = text.components(separatedBy: "\n")
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: argbColor(color)]
+        let sizes = lines.map { NSAttributedString(string: $0, attributes: attrs).size() }
+        let w = sizes.map { $0.width }.max() ?? 0
+        let lh = CGFloat(size) * 1.2
+        let pad = CGFloat(size) * 0.4
+        let hTot = lh * CGFloat(lines.count)
+        let cx = CGFloat(x), cy = CGFloat(y)
+        let box = CGRect(x: cx - w / 2 - pad, y: cy - hTot / 2 - pad / 2, width: w + 2 * pad, height: hTot + pad)
+        ctx.setFillColor(argbColor(bg).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: box, cornerRadius: CGFloat(size) * 0.35).cgPath)
+        ctx.fillPath()
+        UIGraphicsPushContext(ctx)
+        for (i, l) in lines.enumerated() {
+            let s = NSAttributedString(string: l, attributes: attrs)
+            s.draw(at: CGPoint(x: cx - sizes[i].width / 2, y: cy - hTot / 2 + lh * CGFloat(i) + (lh - sizes[i].height) / 2))
+        }
+        UIGraphicsPopContext()
+    }
 }
 
 /// The drawing area: renders through the shared engine and turns touches into its actions.
@@ -321,18 +343,31 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    /// One A4 page PDF of the current view on white paper.
-    func exportPDF(to url: URL) throws {
+    /// A one-page PDF on white paper. [paper] in points (A4 = 595 x 842); [landscape] nil = match the screen;
+    /// [mono] prints everything black; [whole] fits the whole drawing or layout sheet instead of the current view.
+    func exportPDF(to url: URL, paper: CGSize = CGSize(width: 595, height: 842), landscape: Bool? = nil,
+                   mono: Bool = false, whole: Bool = false) throws {
         let w = max(bounds.width, 1), h = max(bounds.height, 1)
-        let landscape = w >= h
-        let page = landscape ? CGRect(x: 0, y: 0, width: 842, height: 595) : CGRect(x: 0, y: 0, width: 595, height: 842)
-        let k = min(page.width / w, page.height / h)
-        let ox = (page.width - w * k) / 2, oy = (page.height - h * k) / 2
+        let land = landscape ?? (w >= h)
+        let long = max(paper.width, paper.height), short = min(paper.width, paper.height)
+        let page = land ? CGRect(x: 0, y: 0, width: long, height: short) : CGRect(x: 0, y: 0, width: short, height: long)
+        let margin: CGFloat = 18
+        let pw = page.width - 2 * margin, ph = page.height - 2 * margin
+        let v = core.pdfView(pw: Float(pw), ph: Float(ph), vw: Int32(w), vh: Int32(h), whole: whole)
         try UIGraphicsPDFRenderer(bounds: page).writePDF(to: url) { r in
             r.beginPage()
-            let p = CGPainter(ctx: r.cgContext, canvas: self, pixel: 0.3)
-            core.renderView(p: p, s: core.scale * Float(k), tx: core.tx * Float(k) + Float(ox), ty: core.ty * Float(k) + Float(oy),
-                            dark: false, w: Int32(page.width), h: Int32(page.height))
+            let c = r.cgContext
+            c.setFillColor(UIColor.white.cgColor)
+            c.fill(page)
+            c.saveGState()
+            c.translateBy(x: margin, y: margin)
+            c.clip(to: CGRect(x: 0, y: 0, width: pw, height: ph))
+            let p = CGPainter(ctx: c, canvas: nil, pixel: 0.3)
+            PrintMode.shared.mono = mono
+            core.renderView(p: p, s: v.get(index: 0), tx: v.get(index: 1), ty: v.get(index: 2),
+                            dark: false, w: Int32(pw), h: Int32(ph))
+            PrintMode.shared.mono = false
+            c.restoreGState()
         }
     }
 
