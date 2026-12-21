@@ -231,16 +231,18 @@ class MainActivity : AppCompatActivity() {
         try {
             val doc = DxfReader.read(file.readBytes())
             for (e in doc.entities) if (!doc.hidden(e)) doc.primsOf(e)
+            doc.startLayout?.let { doc.layoutPrims(it) }
             val count = doc.entities.count { !doc.hidden(it) }
             runOnUiThread {
                 setBusy(false)
                 empty.visibility = View.GONE
                 cad.setDocument(doc)
-                toolbar.subtitle = null
+                toolbar.subtitle = doc.startLayout?.name
                 updateTitle()
                 val u = if (doc.unitName.isEmpty()) "" else " • units ${doc.unitName}"
                 val lay = if (doc.layouts.isEmpty()) "" else " • ${doc.layouts.size} layout${if (doc.layouts.size == 1) "" else "s"} (⋮ → Layouts)"
-                status.text = "$count objects${doc.info} • AutoCAD ${doc.versionLabel}$u$lay"
+                val start = doc.startLayout?.let { " • showing layout \"${it.name}\" (Model is under ⋮ → Layouts)" } ?: ""
+                status.text = "$count objects${doc.info} • AutoCAD ${doc.versionLabel}$u$lay$start"
             }
         } catch (e: OutOfMemoryError) {
             fail("This drawing is too large to open on this phone.")
@@ -324,7 +326,7 @@ class MainActivity : AppCompatActivity() {
             .setMultiChoiceItems(names, checked) { _, which, isChecked -> list[which].visible = isChecked }
             .setPositiveButton("Done", null)
             .setNeutralButton("All on") { _, _ -> list.forEach { it.visible = true } }
-            .setOnDismissListener { cad.rebuild() }
+            .setOnDismissListener { d.applyLayerChanges(); cad.rebuild() }
             .show()
     }
 

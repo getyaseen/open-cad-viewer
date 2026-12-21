@@ -36,6 +36,7 @@ fun displayColor(c: Int, dark: Boolean): Int {
     val a = c ushr 24
     return when {
         c == Aci.FG -> fg
+        c == Aci.BG -> if (dark) 0xFF121212.toInt() else 0xFFFFFFFF.toInt()
         a != 0xFF && a != 0 -> c
         !dark && (c or 0xFF000000.toInt()) == 0xFFFFFFFF.toInt() -> 0xFF000000.toInt()
         else -> c or 0xFF000000.toInt()
@@ -128,11 +129,13 @@ class CadCore(private val dp: Float) {
     /** Builds everything a drawing needs before it is shown (safe to call on a background thread). */
     fun prepare(d: CadDocument) {
         for (e in d.entities) if (!d.hidden(e)) d.primsOf(e)
+        d.startLayout?.let { d.layoutPrims(it) }
     }
 
     fun setDocument(d: CadDocument) {
         doc = d
-        layoutCur = null
+        // Open on the layout sheet when the drawing was saved that way (like AutoCAD and DWG FastView).
+        layoutCur = d.startLayout
         selection.clear(); undoStack.clear(); pts.clear(); stroke = null; loupe = null
         rebuild()
         if (width > 0) fit() else needFit = true
@@ -766,6 +769,7 @@ class CadCore(private val dp: Float) {
         val count = d.entities.count { !d.hidden(it) }
         val u = if (d.unitName.isEmpty()) "" else " • units ${d.unitName}"
         val lay = if (d.layouts.isEmpty()) "" else " • ${d.layouts.size} layout${if (d.layouts.size == 1) "" else "s"}"
-        return "$count objects${d.info} • AutoCAD ${d.versionLabel}$u$lay"
+        val start = d.startLayout?.let { " • showing layout \"${it.name}\" (Model is under Layouts)" } ?: ""
+        return "$count objects${d.info} • AutoCAD ${d.versionLabel}$u$lay$start"
     }
 }

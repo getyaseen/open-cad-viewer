@@ -481,7 +481,7 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
                     self.spinner.stopAnimating()
                     self.home.isHidden = true
                     self.core.setDocument(d: doc)
-                    self.navigationItem.prompt = nil
+                    self.navigationItem.prompt = doc.startLayout?.name
                     self.updateTitle()
                     self.statusLabel.text = self.core.summary()
                 }
@@ -562,7 +562,10 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
             for l in layers { l.visible = true }
             picker.setAllChecked(true)
         }
-        vc.onDone = { [weak self] in self?.core.rebuild() }
+        vc.onDone = { [weak self] in
+            _ = self?.core.doc?.applyLayerChanges()
+            self?.core.rebuild()
+        }
         present(UINavigationController(rootViewController: vc), animated: true)
     }
 
@@ -652,7 +655,9 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
 
     private func share(_ url: URL) {
         let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        // iPad shows the share sheet as a popover; anchor it to the menu button area.
         vc.popoverPresentationController?.sourceView = view
+        vc.popoverPresentationController?.sourceRect = CGRect(x: view.bounds.maxX - 60, y: view.safeAreaInsets.top, width: 1, height: 1)
         present(vc, animated: true)
     }
 

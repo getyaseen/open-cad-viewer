@@ -42,13 +42,19 @@ class PrimBuilder(private val doc: CadDocument) {
     }
 
     private fun colorOf(s: Sub, layer: Layer, inh: Int?): Int {
-        s.s(420)?.trim()?.toIntOrNull()?.let { return it or 0xFF000000.toInt() }
-        val c = s.i(62, 256)
-        return when {
-            c == 0 -> inh ?: Aci.FG
-            c >= 256 || c < 0 -> layer.color
-            else -> Aci.rgb(c)
+        val base = s.s(420)?.trim()?.toIntOrNull()?.let { it or 0xFF000000.toInt() } ?: run {
+            val c = s.i(62, 256)
+            when {
+                c == 0 -> inh ?: Aci.FG
+                c >= 256 || c < 0 -> layer.color
+                else -> Aci.rgb(c)
+            }
         }
+        // Transparency (code 440 = 0x020000AA, AA = opacity 0..255). Not applied to colour 7.
+        val t = s.s(440)?.trim()?.toLongOrNull()?.toInt() ?: return base
+        if ((t ushr 24) != 2 || base == Aci.FG || base == Aci.BG) return base
+        val a = (t and 0xFF).coerceIn(25, 255)
+        return (base and 0x00FFFFFF) or (a shl 24)
     }
 
     /** Object Coordinate System: for 2D work only the mirrored case (extrusion 0,0,-1) matters. */
@@ -249,12 +255,15 @@ class PrimBuilder(private val doc: CadDocument) {
                 line(layer, color, f, f.toArray())
             }
             "HATCH" -> hatch(s, m, layer, color)
+            "WIPEOUT" -> wipeout(s, m, layer)
         }
     }
 
     private fun insert(subs: List<Sub>, m: Mat2, layer: Layer, color: Int, lt: String, inhL: Layer?, inhC: Int?, inhLt: String?, depth: Int) {
         val s = subs[0]
         val b = doc.blocks[s.s(2)?.trim() ?: ""]
+        // A block placed on a frozen layer shows nothing (AutoCAD rule), even its parts on other layers.
+        if (layer.frozen && !layer.visible) return
         if (b != null && depth <= 12) {
             val o = ocs(m, s)
             val sx = s.d(41, 1.0)
@@ -276,8 +285,42 @@ class PrimBuilder(private val doc: CadDocument) {
         for (a in subs.drop(1)) if (a.type == "ATTRIB") emit(listOf(a), m, inhL, inhC, inhLt, depth)
     }
 
+    /** WIPEOUT: a mask painted in the background colour over what was drawn before it. */
+    private fun wipeout(s: Sub, m: Mat2, layer: Layer) {
+        val ix = s.d(10); val iy = s.d(20)
+        val ux = s.d(11); val uy = s.d(21)
+        val vx = s.d(12); val vy = s.d(22)
+        val px = DList(); val py = DList()
+        var seen = false
+        for (q in s.p) {
+            if (q.code == 14) { px.add(num(q)); py.add(0.0); seen = true }
+            else if (q.code == 24 && seen) py.setLast(num(q))
+        }
+        var xs = px; var ys = py
+        if (px.n == 2) { // rectangle given by two corners
+            xs = DList(); ys = DList()
+            xs.add(px[0]); ys.add(py[0]); xs.add(px[1]); ys.add(py[0]); xs.add(px[1]); ys.add(py[1]); xs.add(px[0]); ys.add(py[1])
+        }
+        if (xs.n < 3) {
+            xs = DList(); ys = DList()
+            xs.add(-0.5); ys.add(-0.5); xs.add(0.5); ys.add(-0.5); xs.add(0.5); ys.add(0.5); xs.add(-0.5); ys.add(0.5)
+        }
+        val f = FloatList(xs.n * 2)
+        for (k in 0 until xs.n) {
+            // pixel space: image is 1x1, origin at its top-left corner
+            val a = xs[k] + 0.5; val b = 0.5 - ys[k]
+            f.pt(m, ix + ux * a + vx * b, iy + uy * a + vy * b)
+        }
+        out.add(FillPrim(layer, Aci.BG, listOf(f.toArray())))
+    }
+
     private fun text(s: Sub, m: Mat2, layer: Layer, color: Int) {
         if (s.type == "ATTRIB" && (s.i(70) and 1) != 0) return
+        // AutoCAD 2018+ multiline attribute: the real text is an embedded MTEXT after "101 Embedded Object".
+        if (s.type == "ATTRIB") {
+            val k = s.p.indexOfFirst { it.code == 101 }
+            if (k >= 0) { mtext(Sub("MTEXT", s.p.subList(k + 1, s.p.size)), m, layer, color); return }
+        }
         val raw = s.s(1) ?: return
         val t = TextUtil.decode(raw)
         if (t.isBlank()) return

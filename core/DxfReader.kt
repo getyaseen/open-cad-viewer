@@ -78,6 +78,7 @@ object DxfReader {
         var entStart = -1
         var entEnd = -1
         var ltscale = 1.0
+        var tilemode = 1
         val ltypes = HashMap<String, DoubleArray>()
         val styleWidth = HashMap<String, Double>()
         val brNames = HashMap<String, String>()
@@ -106,6 +107,7 @@ object DxfReader {
                                     "\$INSUNITS" -> units = pairs[i + 1].value.trim().toIntOrNull() ?: 0
                                     "\$EXTMIN" -> extMin = readPt(pairs, i + 1)
                                     "\$EXTMAX" -> extMax = readPt(pairs, i + 1)
+                                    "\$TILEMODE" -> tilemode = pairs[i + 1].value.trim().toIntOrNull() ?: 1
                                     "\$LTSCALE" -> ltscale = pairs[i + 1].value.trim().toDoubleOrNull()?.takeIf { it > 0 } ?: 1.0
                                 }
                             }
@@ -135,6 +137,7 @@ object DxfReader {
                                             val aci = abs(c).let { if (it == 0) 7 else it }
                                             val ly = Layer(nm, aci, tc, c >= 0 && (fl and 1) == 0)
                                             ly.linetype = sub.s(6)?.trim()?.uppercase() ?: "CONTINUOUS"
+                                            ly.frozen = (fl and 1) != 0
                                             layers[nm] = ly
                                             sub.s(5)?.trim()?.let { layerHandles[it] = nm }
                                             if (nm == "0") layer0 = entry
@@ -246,9 +249,14 @@ object DxfReader {
             val ents = if (bn.equals("*Paper_Space", true)) paperEnts else blocks[bn]?.entities ?: emptyList()
             if (ents.isEmpty()) continue
             val lim = r.limits?.takeIf { it[2] - it[0] > 0 && it[3] - it[1] > 0 && it.all { v -> abs(v) < 1e9 } }
-            doc.layouts.add(Layout(r.name, r.order, ents, lim))
+            val l = Layout(r.name, r.order, ents, lim)
+            doc.layouts.add(l)
+            if (tilemode == 0 && bn.equals("*Paper_Space", true)) doc.startLayout = l
         }
-        if (doc.layouts.isEmpty() && paperEnts.isNotEmpty()) doc.layouts.add(Layout("Layout1", 1, paperEnts, null))
+        if (doc.layouts.isEmpty() && paperEnts.isNotEmpty()) {
+            doc.layouts.add(Layout("Layout1", 1, paperEnts, null))
+            if (tilemode == 0) doc.startLayout = doc.layouts[0]
+        }
         val model = entities.count { !it.paper }
         val paper = entities.size - model
         val msBlock = blocks.entries.firstOrNull { it.key.equals("*Model_Space", true) }?.value

@@ -80,7 +80,7 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
 
     fun setDocument(d: CadDocument) {
         doc = d
-        layoutCur = null
+        layoutCur = d.startLayout
         selection.clear(); undo.clear(); pts.clear(); stroke = null
         rebuild()
         if (width > 0) fit() else needFit = true
@@ -211,6 +211,7 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
 
     private fun col(c: Int, fg: Int, dark: Boolean): Int = when {
         c == Aci.FG -> fg
+        c == Aci.BG -> if (dark) Color.rgb(18, 18, 18) else Color.WHITE
         (c ushr 24) != 0xFF && (c ushr 24) != 0 -> c // translucent tint (dense hatch)
         !dark && (c or 0xFF000000.toInt()) == Color.WHITE -> Color.BLACK
         else -> c or 0xFF000000.toInt()

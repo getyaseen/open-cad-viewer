@@ -9,6 +9,8 @@ class DxfPair(val code: Int, val value: String)
 class Layer(val name: String, var aci: Int, var trueColor: Int?, var visible: Boolean) {
     val color: Int get() = trueColor ?: Aci.rgb(aci)
     var linetype: String = "CONTINUOUS"
+    /** Frozen in the drawing: a block placed on a frozen layer hides everything inside it. */
+    var frozen = false
 }
 
 /** A paper-space viewport: shows part of model space, scaled, inside a rectangle on the sheet. */
@@ -90,6 +92,8 @@ class CadDocument(
     /** Text style name (upper case) -> width factor. */
     val styleWidth = HashMap<String, Double>()
     val layouts = ArrayList<Layout>()
+    /** The layout the drawing was saved on (when $TILEMODE is 0); viewers open it first. */
+    var startLayout: Layout? = null
     /** Layer handle -> name (viewports list frozen layers by handle). */
     val layerHandles = HashMap<String, String>()
     /** True when the drawing has nothing in model space, so layout (paper space) objects are shown instead. */
@@ -99,6 +103,20 @@ class CadDocument(
     /** Short description of where the objects came from, for the status line. */
     var info = ""
     fun hidden(e: Entity) = e.paper && !showPaper
+
+    /**
+     * Call after the layer list closes. A frozen layer that was switched on is thawed, and drawings are
+     * rebuilt so blocks placed on it appear. Returns true if anything was rebuilt.
+     */
+    fun applyLayerChanges(): Boolean {
+        var thawed = false
+        for (l in layers.values) if (l.frozen && l.visible) { l.frozen = false; thawed = true }
+        if (thawed) {
+            for (e in entities) e.prims = null
+            for (l in layouts) l.prims = null
+        }
+        return thawed
+    }
     val base: Mat2 = Mat2.t(-originX, -originY)
 
     fun layer(name: String): Layer = layers.getOrPut(name) { Layer(name, 7, null, true) }
@@ -200,6 +218,8 @@ fun FloatList.pt(m: Mat2, x: Double, y: Double) {
 /** AutoCAD Color Index -> RGB. Colour 7 is returned as FG (white on dark, black on light). */
 object Aci {
     const val FG = 0
+    /** Background colour (WIPEOUT masks): dark or white depending on the view. */
+    const val BG = 1
     private val table = IntArray(256)
 
     init {
