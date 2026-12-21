@@ -263,7 +263,12 @@ class FillPrim(layer: Layer, color: Int, val polys: List<FloatArray>) : Prim(lay
 class TextPrim(
     layer: Layer, color: Int,
     val x: Float, val y: Float, val h: Float, val rot: Float, val wf: Float, val mirror: Boolean,
-    val lines: List<String>, val hAlign: Int, val dy0: Float, val step: Float
+    val lines: List<String>, val hAlign: Int, val dy0: Float, val step: Float,
+    /**
+     * When > 0: the width (local units) AutoCAD gave this one-line text. The platform stretches its own
+     * font to exactly this width from (x, y), so text sits where it does in AutoCAD whatever the font.
+     */
+    val fitW: Float = 0f
 ) : Prim(layer, color) {
     val maxChars: Int = lines.maxOfOrNull { it.length } ?: 0
 }

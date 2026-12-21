@@ -74,6 +74,13 @@ class FillItem(val color: Int, val polys: List<FloatArray>)
 /** Everything visible, grouped for fast drawing. Coordinates are local drawing units. */
 class Batch {
     internal val segMap = LinkedHashMap<Int, FloatList>()
+    /**
+     * The drawing split in draw order wherever a wipeout (background mask) comes after other objects, so the mask
+     * hides what is under it as in AutoCAD. Platforms draw each part with [drawBatch] in turn.
+     */
+    internal val parts = ArrayList<Batch>()
+    fun partCount(): Int = parts.size
+    fun partAt(i: Int): Batch = parts[i]
     val fills = ArrayList<FillItem>()
     val texts = ArrayList<TextPrim>()
     internal val snaps = FloatList(1024)
@@ -129,7 +136,7 @@ class CadCore(private val dp: Float) {
     /** Unit assumed for drawings saved without one ("" = unitless). */
     var assumeUnit = ""
     /** Decimal places for measurements. */
-    var decimals = 2
+    var decimals = 3
     /** Colour (AutoCAD colour number) of new markup: pen, notes, rectangles, clouds, arrows. */
     var markupColor = 1
 
@@ -233,11 +240,13 @@ class CadCore(private val dp: Float) {
 
     private fun makeBatch(prims: Sequence<Prim>, skip: Set<String>): Batch {
         val b = Batch()
+        var cur = Batch()
+        b.parts.add(cur)
         for (p in prims) {
             if (!p.layer.visible || p.layer.name in skip) continue
             when (p) {
                 is LinePrim -> {
-                    val fl = b.segMap.getOrPut(p.color) { FloatList(4096) }
+                    val fl = cur.segMap.getOrPut(p.color) { FloatList(4096) }
                     val a = p.pts
                     var k = 0
                     while (k + 3 < a.size) {
@@ -249,7 +258,7 @@ class CadCore(private val dp: Float) {
                     b.snaps.addAll(p.snaps)
                 }
                 is SegPrim -> {
-                    val fl = b.segMap.getOrPut(p.color) { FloatList(4096) }
+                    val fl = cur.segMap.getOrPut(p.color) { FloatList(4096) }
                     val a = p.segs
                     var k = 0
                     while (k + 3 < a.size) {
@@ -260,15 +269,19 @@ class CadCore(private val dp: Float) {
                     b.snaps.addAll(p.snaps)
                 }
                 is FillPrim -> {
+                    // A wipeout after lines or text must cover them: start a new part drawn on top.
+                    if (p.color == Aci.BG && (cur.segMap.isNotEmpty() || cur.texts.isNotEmpty())) {
+                        cur = Batch(); b.parts.add(cur)
+                    }
                     for (poly in p.polys) {
                         var k = 0
                         while (k + 1 < poly.size) { b.ext(poly[k], poly[k + 1]); k += 2 }
                     }
-                    b.fills.add(FillItem(p.color, p.polys))
+                    cur.fills.add(FillItem(p.color, p.polys))
                 }
                 is TextPrim -> {
                     // no snap points on text: measuring must land on geometry, not on labels
-                    b.texts.add(p)
+                    cur.texts.add(p)
                     b.ext(p.x, p.y)
                 }
             }
@@ -384,7 +397,7 @@ class CadCore(private val dp: Float) {
         val l = layoutCur
         if (d == null || l == null) {
             p.clear(if (dark) 0xFF121212.toInt() else 0xFFFFFFFF.toInt())
-            modelBatch?.let { p.drawBatch(it, s, tx, ty, dark, w, h) }
+            modelBatch?.let { for (part in it.parts) p.drawBatch(part, s, tx, ty, dark, w, h) }
             return
         }
         val sheet = if (dark) 0xFF121212.toInt() else 0xFFFFFFFF.toInt()
@@ -405,10 +418,10 @@ class CadCore(private val dp: Float) {
             p.pushClip(x0, y0, x1, y1)
             val px = vp.cx - vp.k * (vp.mx - d.originX)
             val py = vp.cy - vp.k * (vp.my - d.originY)
-            p.drawBatch(b, (vp.k * s).toFloat(), (px * s + tx).toFloat(), (ty - py * s).toFloat(), dark, w, h)
+            for (part in b.parts) p.drawBatch(part, (vp.k * s).toFloat(), (px * s + tx).toFloat(), (ty - py * s).toFloat(), dark, w, h)
             p.popClip()
         }
-        layoutBatch?.let { p.drawBatch(it, s, tx, ty, dark, w, h) }
+        layoutBatch?.let { for (part in it.parts) p.drawBatch(part, s, tx, ty, dark, w, h) }
     }
 
     private fun sx(x: Double) = (x * scale + tx).toFloat()
@@ -452,7 +465,7 @@ class CadCore(private val dp: Float) {
     private fun drawOverlays(p: Painter) {
         val d = doc ?: return
         val sel = 0xFF00B0FF.toInt()
-        val meas = 0xFFFFB74D.toInt()
+        val meas = measCol
         for (e in selection) for (pr in d.primsOf(e)) primScreen(p, pr, sel, 3 * dp)
         for (m in marks) if (m.layout === layoutCur) drawMark(p, d, m)
         if (pts.isNotEmpty()) {
@@ -465,7 +478,31 @@ class CadCore(private val dp: Float) {
             } else {
                 for (k in 0 until pts.size - 1) p.line(sx(pts[k][0]), sy(pts[k][1]), sx(pts[k + 1][0]), sy(pts[k + 1][1]), meas, 2 * dp)
             }
-            for (q in pts) p.circle(sx(q[0]), sy(q[1]), 5 * dp, meas, true, 0f)
+            for (q in pts) marker(p, sx(q[0]), sy(q[1]))
+        }
+        cursor?.let { c ->
+            val q = cursorPoint ?: return@let
+            val x = sx(q[0]); val y = sy(q[1])
+            val r = 22 * dp
+            p.line(x - r, y, x + r, y, measCol, 1.5f * dp)
+            p.line(x, y - r, x, y + r, measCol, 1.5f * dp)
+            if (lastSnapKind == 1) p.strokeRect(x - 6 * dp, y - 6 * dp, x + 6 * dp, y + 6 * dp, 0xFF00E676.toInt(), 1.5f * dp)
+            else if (lastSnapKind == 2) {
+                p.line(x - 6 * dp, y - 6 * dp, x + 6 * dp, y + 6 * dp, 0xFF00E676.toInt(), 1.5f * dp)
+                p.line(x - 6 * dp, y + 6 * dp, x + 6 * dp, y - 6 * dp, 0xFF00E676.toInt(), 1.5f * dp)
+            }
+            val last = pts.lastOrNull()
+            if (last != null && tool != COORD) {
+                p.line(sx(last[0]), sy(last[1]), x, y, measCol, 2 * dp)
+                if (tool == AREA && pts.size >= 2) p.line(x, y, sx(pts[0][0]), sy(pts[0][1]), measCol, 1 * dp)
+                val live = when (tool) {
+                    DIST, DIM -> evaluate(DIST, listOf(last, q))?.label
+                    AREA -> if (pts.size >= 2) evaluate(AREA, pts + listOf(q))?.label else evaluate(DIST, listOf(last, q))?.label
+                    ANGLE -> if (pts.size == 2) evaluate(ANGLE, pts + listOf(q))?.label else null
+                    else -> evaluate(DIST, listOf(last, q))?.label
+                }
+                if (live != null) p.label((sx(last[0]) + x) / 2, (sy(last[1]) + y) / 2 - 24 * dp, live, 0xFFFFFFFF.toInt(), labelBg, 20 * dp)
+            }
         }
         loupe?.let { lp ->
             val q = snap(lp[0], lp[1])
@@ -489,8 +526,16 @@ class CadCore(private val dp: Float) {
         }
     }
 
-    private val measCol = 0xFFFFB74D.toInt()
-    private val labelBg = 0xE0202124.toInt()
+    private val measCol = 0xFF4DE8F0.toInt()   // DWG FastView's cyan
+    private val labelBg = 0x99000000.toInt()
+
+    /** End marker like DWG FastView: a circle with a cross. */
+    private fun marker(p: Painter, x: Float, y: Float) {
+        val r = 7 * dp
+        p.circle(x, y, r, measCol, false, 2 * dp)
+        p.line(x - r * 1.5f, y, x + r * 1.5f, y, measCol, 1.5f * dp)
+        p.line(x, y - r * 1.5f, x, y + r * 1.5f, measCol, 1.5f * dp)
+    }
 
     private fun drawMark(p: Painter, d: CadDocument, m: Mark) {
         val w = 2 * dp
@@ -498,12 +543,13 @@ class CadCore(private val dp: Float) {
         when (m.kind) {
             DIST, DIM -> if (q.size == 2) {
                 p.line(sx(q[0][0]), sy(q[0][1]), sx(q[1][0]), sy(q[1][1]), measCol, w)
-                for (r in q) p.circle(sx(r[0]), sy(r[1]), 3.5f * dp, measCol, true, 0f)
+                for (r in q) marker(p, sx(r[0]), sy(r[1]))
             }
             AREA -> {
                 val xy = FloatArray(q.size * 2)
                 for (k in q.indices) { xy[2 * k] = sx(q[k][0]); xy[2 * k + 1] = sy(q[k][1]) }
-                p.polygon(xy, 0x40FFB74D, measCol, w)
+                p.polygon(xy, 0x404DE8F0, measCol, w)
+                for (r in q) marker(p, sx(r[0]), sy(r[1]))
             }
             ANGLE -> if (q.size == 3) {
                 val v = q[1]
@@ -534,9 +580,10 @@ class CadCore(private val dp: Float) {
                 }
             }
         }
-        var lx = sx(m.lx); var ly = sy(m.ly)
-        if (m.kind == COORD || m.kind == ANGLE) { ly -= 22 * dp }
-        p.label(lx, ly, m.label, 0xFFFFFFFF.toInt(), labelBg, 13 * dp)
+        val lx = sx(m.lx); var ly = sy(m.ly)
+        // big number above the line, as in DWG FastView
+        ly -= if (m.kind == AREA) 0f else 24 * dp
+        p.label(lx, ly, m.label, 0xFFFFFFFF.toInt(), labelBg, 20 * dp)
     }
 
     private fun recText(label: String) = label.replace('\n', ' ') + (layoutCur?.let { " (layout ${it.name})" } ?: "")
@@ -562,14 +609,19 @@ class CadCore(private val dp: Float) {
         when (kind) {
             DIST -> {
                 if (q.size < 2) return null
+                val dx = q[1][0] - q[0][0]
+                val dy = q[1][1] - q[0][1]
+                val ang = angText(atan2(dy, dx))
+                val mx = (q[0][0] + q[1][0]) / 2; val my = (q[0][1] + q[1][1]) / 2
+                if (!inLayout) {
+                    val len = lenText(hypot(dx, dy))
+                    return Eval("Distance $len   ΔX ${lenText(abs(dx))}   ΔY ${lenText(abs(dy))}   Angle $ang", f3(hypot(dx, dy) * convFactor().first), mx, my)
+                }
+                // In a layout DWG FastView measures on the sheet; the real (model) size through the viewport is shown too.
+                val sheet = f3(hypot(dx, dy))
                 val vp = measureVp(q)
-                val model = vp != null || !inLayout
-                val sc = if (vp != null) 1 / vp.k else 1.0
-                val dx = (q[1][0] - q[0][0]) * sc
-                val dy = (q[1][1] - q[0][1]) * sc
-                val len = lenText(hypot(dx, dy), model)
-                return Eval("Distance $len   ΔX ${lenText(abs(dx), model)}   ΔY ${lenText(abs(dy), model)}   Angle ${angText(atan2(dy, dx))}",
-                    len, (q[0][0] + q[1][0]) / 2, (q[0][1] + q[1][1]) / 2)
+                val real = vp?.let { "   = ${lenText(hypot(dx, dy) / it.k)} real size (viewport 1:${trimmed(1 / it.k, 2)})" } ?: ""
+                return Eval("Distance $sheet   ΔX ${f3(abs(dx))}   ΔY ${f3(abs(dy))}   Angle $ang$real", sheet, mx, my)
             }
             AREA -> {
                 if (q.size < 3) return null
@@ -580,12 +632,11 @@ class CadCore(private val dp: Float) {
                     per += hypot(r[0] - p[0], r[1] - p[1])
                     cx += p[0]; cy += p[1]
                 }
+                a = abs(a) / 2
+                if (!inLayout) return Eval("Area ${areaText(a)}   Perimeter ${lenText(per)}", areaText(a).substringBefore("  ("), cx / q.size, cy / q.size)
                 val vp = measureVp(q)
-                val model = vp != null || !inLayout
-                val sc = if (vp != null) 1 / vp.k else 1.0
-                a = abs(a) / 2 * sc * sc
-                per *= sc
-                return Eval("Area ${areaText(a, model)}   Perimeter ${lenText(per, model)}", areaText(a, model), cx / q.size, cy / q.size)
+                val real = vp?.let { "   = ${areaText(a / (it.k * it.k))} real size" } ?: ""
+                return Eval("Area ${f3(a)}   Perimeter ${f3(per)}$real", f3(a), cx / q.size, cy / q.size)
             }
             ANGLE -> {
                 if (q.size < 3) return null
@@ -606,6 +657,49 @@ class CadCore(private val dp: Float) {
         }
         return null
     }
+
+    // ------------------------------------------------------------------ drag cursor (DWG FastView style)
+
+    /** Finger position while placing a point by dragging; the cursor sits above-left of the finger so it stays visible. */
+    private var cursor: FloatArray? = null
+    private var cursorPoint: DoubleArray? = null
+    private val POINT_TOOLS = setOf(DIST, AREA, ANGLE, COORD, LINE, CIRCLE, RECT, CLOUD, ARROW, DIM, MOVE, COPY, ROTATE, SCALE)
+
+    /** True when one-finger drags place points with a cursor (two fingers then move and zoom). */
+    fun usesCursor(): Boolean = doc != null && tool in POINT_TOOLS
+
+    private fun cursorScreen(x: Float, y: Float) = floatArrayOf(x - 28 * dp, y - 72 * dp)
+
+    fun cursorStart(x: Float, y: Float) { cursorMove(x, y) }
+
+    fun cursorMove(x: Float, y: Float) {
+        if (!usesCursor()) return
+        val c = cursorScreen(x, y)
+        cursor = c
+        cursorPoint = snap(c[0], c[1])
+        val last = pts.lastOrNull()
+        val q = cursorPoint!!
+        when {
+            last != null && tool == DIST -> evaluate(DIST, listOf(last, q))?.let { status(it.status) }
+            tool == AREA && pts.size >= 2 -> evaluate(AREA, pts + listOf(q))?.let { status(it.status) }
+            tool == COORD -> evaluate(COORD, listOf(q))?.let { status(it.status) }
+            else -> status("Lift your finger to place the point. Use two fingers to move the drawing")
+        }
+        redraw()
+    }
+
+    /** Places the point under the cursor. */
+    fun cursorEnd() {
+        val c = cursor ?: return
+        cursor = null; cursorPoint = null
+        tap(c[0], c[1])
+    }
+
+    fun cursorCancel() { cursor = null; cursorPoint = null; redraw() }
+    val cursorActive: Boolean get() = cursor != null
+
+    /** Screen position of the cursor (for the platform magnifier), or null. */
+    fun cursorAt(): FloatArray? = cursor?.copyOf()
 
     // ------------------------------------------------------------------ stretching a measurement
 
@@ -638,15 +732,24 @@ class CadCore(private val dp: Float) {
                 }
             }
         }
+        if (grabIndex >= 0) {
+            val q = if (grabPending) pts[grabIndex] else grabMark!!.pts[grabIndex]
+            grabDx = sx(q[0]) - x; grabDy = sy(q[1]) - y
+        }
         return grabIndex >= 0
     }
+
+    private var grabDx = 0f
+    private var grabDy = 0f
 
     val grabbing: Boolean get() = grabIndex >= 0
 
     fun grabMove(x: Float, y: Float) {
         if (grabIndex < 0) return
-        loupe = floatArrayOf(x, y)
-        val p = snap(x, y)
+        // the point follows the finger at an offset, so it stays visible (as in DWG FastView)
+        val c = floatArrayOf(x + grabDx, y + grabDy)
+        loupe = c
+        val p = snap(c[0], c[1])
         val m = grabMark
         if (grabPending) {
             if (grabIndex < pts.size) pts[grabIndex] = p
@@ -729,7 +832,7 @@ class CadCore(private val dp: Float) {
 
     private fun hint() {
         val prefix = layoutCur?.let { "Layout \"${it.name}\". " } ?: ""
-        val hold = " Press and hold for a magnifier."
+        val hold = " Or drag: a cursor appears above your finger, lift to place the point. Two fingers move and zoom."
         status(prefix + when (tool) {
             PAN -> "Drag to move, pinch to zoom, double-tap to zoom in"
             SELECT -> "Tap objects to select them. Tap empty space to clear"
@@ -844,7 +947,7 @@ class CadCore(private val dp: Float) {
                 if (dd < bestD) { bestD = dd; hit = doubleArrayOf(qx, qy) }
             }
         }
-        for (fl in b.segMap.values) scan(fl.a, fl.n, 1f, 0.0, 0.0)
+        for (part in b.parts) for (fl in part.segMap.values) scan(fl.a, fl.n, 1f, 0.0, 0.0)
         val d = doc
         val l = layoutCur
         if (d != null && l != null) {
@@ -854,7 +957,7 @@ class CadCore(private val dp: Float) {
                 if (vb != null) {
                     val px = vp.cx - vp.k * (vp.mx - d.originX)
                     val py = vp.cy - vp.k * (vp.my - d.originY)
-                    for (fl in vb.segMap.values) scan(fl.a, fl.n, vp.k.toFloat(), px, py)
+                    for (part in vb.parts) for (fl in part.segMap.values) scan(fl.a, fl.n, vp.k.toFloat(), px, py)
                 }
             }
         }

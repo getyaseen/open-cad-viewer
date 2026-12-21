@@ -155,10 +155,16 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
                 textPaint.color = displayColor(t.color, dark)
                 textPaint.textSize = hs
                 textPaint.textAlign = when (t.hAlign) { 1 -> Paint.Align.CENTER; 2 -> Paint.Align.RIGHT; else -> Paint.Align.LEFT }
+                // Text with a known AutoCAD width is stretched to it, so it lines up as in AutoCAD.
+                var kx = t.wf
+                if (t.fitW > 0f && t.lines.size == 1) {
+                    val mw = textPaint.measureText(t.lines[0])
+                    if (mw > 0f) kx = (t.fitW * s / mw).coerceIn(t.wf * 0.4f, t.wf * 2.5f)
+                }
                 canvas.save()
                 canvas.translate(sx, sy)
                 if (t.rot != 0f) canvas.rotate(-Math.toDegrees(t.rot.toDouble()).toFloat())
-                canvas.scale(t.wf, if (t.mirror) -1f else 1f)
+                canvas.scale(kx, if (t.mirror) -1f else 1f)
                 for (k in t.lines.indices) {
                     val up = (t.dy0 - k * t.step) * hs
                     canvas.drawText(t.lines[k], 0f, -up, textPaint)
@@ -270,6 +276,8 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
     }
 
     // Dragging the end of a measurement stretches it (like DWG FastView); a touch that doesn't move is a tap.
+    private var cMoved = false
+    private var cMulti = false
     private var grab = false
     private var grabMoved = false
     private var downX = 0f
@@ -323,6 +331,27 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
             return true
         }
         scaleDet.onTouchEvent(ev)
+        // Measure and draw tools: one finger drags a cursor above the finger (like DWG FastView);
+        // lifting places the point; a touch that doesn't move is a tap. Two fingers move and zoom.
+        if (core.usesCursor()) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { cMoved = false; cMulti = false; downX = ev.x; downY = ev.y }
+                MotionEvent.ACTION_POINTER_DOWN -> { cMulti = true; core.cursorCancel(); magnifier?.dismiss() }
+                MotionEvent.ACTION_MOVE -> if (!cMulti && ev.pointerCount == 1) {
+                    if (!cMoved && kotlin.math.hypot(ev.x - downX, ev.y - downY) > 8 * dp) cMoved = true
+                    if (cMoved) {
+                        core.cursorMove(ev.x, ev.y)
+                        core.cursorAt()?.let { magnifier?.show(it[0], it[1]) }
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    magnifier?.dismiss()
+                    if (!cMulti) { if (cMoved) core.cursorEnd() else core.tap(ev.x, ev.y) }
+                }
+                MotionEvent.ACTION_CANCEL -> { magnifier?.dismiss(); core.cursorCancel() }
+            }
+            return true
+        }
         if (core.tool == CadCore.PEN && core.doc != null && core.layout == null) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> core.penBegin(ev.x, ev.y)

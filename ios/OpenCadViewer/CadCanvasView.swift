@@ -15,6 +15,7 @@ final class BatchCache {
     struct Text {
         let color: Int32; let x: CGFloat; let y: CGFloat; let h: CGFloat; let rot: CGFloat; let wf: CGFloat
         let mirror: Bool; let lines: [String]; let hAlign: Int; let dy0: CGFloat; let step: CGFloat; let maxChars: Int
+        let fitW: CGFloat
     }
     var segs: [Seg] = []
     var fills: [Fill] = []
@@ -53,7 +54,8 @@ final class BatchCache {
             let t = b.textAt(i: Int32(i))
             texts.append(Text(color: t.color, x: CGFloat(t.x), y: CGFloat(t.y), h: CGFloat(t.h), rot: CGFloat(t.rot),
                               wf: CGFloat(t.wf), mirror: t.mirror, lines: t.lines, hAlign: Int(t.hAlign),
-                              dy0: CGFloat(t.dy0), step: CGFloat(t.step), maxChars: Int(t.maxChars)))
+                              dy0: CGFloat(t.dy0), step: CGFloat(t.step), maxChars: Int(t.maxChars),
+                              fitW: CGFloat(t.fitW)))
         }
     }
 }
@@ -124,7 +126,13 @@ final class CGPainter: NSObject, Painter {
             ctx.saveGState()
             ctx.translateBy(x: x, y: y)
             if t.rot != 0 { ctx.rotate(by: -t.rot) }
-            ctx.scaleBy(x: t.wf, y: t.mirror ? -1 : 1)
+            // Text with a known AutoCAD width is stretched to it, so it lines up as in AutoCAD.
+            var kx = t.wf
+            if t.fitW > 0, t.lines.count == 1 {
+                let mw = NSAttributedString(string: t.lines[0], attributes: [.font: font]).size().width
+                if mw > 0 { kx = min(max(t.fitW * sc / mw, t.wf * 0.4), t.wf * 2.5) }
+            }
+            ctx.scaleBy(x: kx, y: t.mirror ? -1 : 1)
             for (k, line) in t.lines.enumerated() {
                 let up = (t.dy0 - CGFloat(k) * t.step) * hs
                 let s = NSAttributedString(string: line, attributes: [.font: font, .foregroundColor: color])
@@ -303,7 +311,7 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
         snapshot?.draw(in: bounds)
         let p = CGPainter(ctx: ctx, canvas: self, pixel: pixel)
         core.renderOverlays(p: p)
-        if core.loupeActive, let lp = loupePoint { drawLoupe(ctx, at: lp) }
+        if core.loupeActive || core.cursorActive, let lp = loupePoint { drawLoupe(ctx, at: lp) }
     }
 
     /// Magnifier: a zoomed circle above the finger with a crosshair at the exact spot.
@@ -401,6 +409,8 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
             interacting = true
             lastPinchCentre = c
             core.penCancel()
+            core.cursorCancel()
+            loupePoint = nil
         case .changed:
             core.zoomAt(fx: Float(c.x), fy: Float(c.y), f: Float(g.scale))
             g.scale = 1
@@ -442,6 +452,22 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
             }
             return
         }
+        // Measure and draw tools: one finger drags a cursor above the finger (like DWG FastView);
+        // lifting the finger places the point. Two fingers move and zoom the drawing.
+        if core.usesCursor() {
+            switch g.state {
+            case .began, .changed:
+                core.cursorMove(x: Float(p.x), y: Float(p.y))
+                if let c = core.cursorAt() { loupePoint = CGPoint(x: CGFloat(c.get(index: 0)), y: CGFloat(c.get(index: 1))) }
+            case .ended:
+                loupePoint = nil
+                core.cursorEnd()
+            default:
+                loupePoint = nil
+                core.cursorCancel()
+            }
+            return
+        }
         switch g.state {
         case .began:
             interacting = true
@@ -463,6 +489,7 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
 
     @objc private func onLongPress(_ g: UILongPressGestureRecognizer) {
         let p = g.location(in: self)
+        if core.usesCursor() { return } // the drag cursor replaces press-and-hold there
         switch g.state {
         case .began:
             if core.loupeStart(x: Float(p.x), y: Float(p.y)) {

@@ -337,6 +337,18 @@ class PrimBuilder(private val doc: CadDocument) {
         if (wf <= 0) wf = 1.0
         val hj = s.i(72)
         val vj = if (s.type == "ATTRIB") s.i(74) else s.i(73)
+        // AutoCAD saves the computed start of aligned text in 10 and the alignment point in 11. Their distance
+        // gives the text's real width in AutoCAD's font; drawing from 10 stretched to that width puts the text
+        // exactly where AutoCAD (and DWG FastView) shows it, even with a different font on the phone.
+        if (hj in 1..5 && s.has(10) && s.has(11)) {
+            val dx = s.d(11) - s.d(10); val dy = s.d(21) - s.d(20)
+            val along = abs(dx * cos(rot) + dy * sin(rot))
+            val w = when (hj) { 1, 4 -> 2 * along; else -> along }
+            if (w > h * 0.05) {
+                emitText(ocs(m, s), s.d(10), s.d(20), h, rot, wf, listOf(t), 0, 0.0, 1.667, layer, color, w)
+                return
+            }
+        }
         val useAlign = (hj != 0 || vj != 0) && hj != 3 && hj != 5 && s.has(11)
         val px = if (useAlign) s.d(11) else s.d(10)
         val py = if (useAlign) s.d(21) else s.d(20)
@@ -350,6 +362,8 @@ class PrimBuilder(private val doc: CadDocument) {
         for (q in s.p) if (q.code == 3) sb.append(q.value)
         sb.append(s.s(1) ?: "")
         val h = s.d(40, 1.0)
+        // A colour written inside the text ({\C1;...}) at its start colours the whole text.
+        val color = TextUtil.leadColor(sb.toString())?.let { if (it < 0) it else Aci.rgb(it) } ?: color
         var lines = TextUtil.mtext(sb.toString()).split('\n')
         val width = s.d(41)
         if (width > 0) lines = TextUtil.wrap(lines, width, h)
@@ -366,7 +380,7 @@ class PrimBuilder(private val doc: CadDocument) {
 
     private fun emitText(
         m: Mat2, px: Double, py: Double, h: Double, rot: Double, wf: Double,
-        lines: List<String>, hAlign: Int, dy0: Double, step: Double, layer: Layer, color: Int
+        lines: List<String>, hAlign: Int, dy0: Double, step: Double, layer: Layer, color: Int, fitW: Double = 0.0
     ) {
         val ax = m.x(px, py)
         val ay = m.y(px, py)
@@ -382,7 +396,7 @@ class PrimBuilder(private val doc: CadDocument) {
             TextPrim(
                 layer, color, ax.toFloat(), ay.toFloat(), (h * upLen).toFloat(),
                 atan2(dirY, dirX).toFloat(), (wf * dirLen / upLen).toFloat(), m.det < 0,
-                lines, hAlign, dy0.toFloat(), step.toFloat()
+                lines, hAlign, dy0.toFloat(), step.toFloat(), (fitW * dirLen).toFloat()
             )
         )
     }
@@ -723,6 +737,36 @@ object TextUtil {
     }
 
     /** Strips MTEXT formatting codes, keeping paragraph breaks as '\n'. */
+    /**
+     * Colour set by a \C (colour number) or \c (true colour) code before any visible character:
+     * an AutoCAD colour number, or an ARGB colour (negative Int). Null when there is none.
+     */
+    fun leadColor(raw: String): Int? {
+        var i = 0
+        val n = raw.length
+        var found: Int? = null
+        while (i < n) {
+            val c = raw[i]
+            if (c == '{' || c == '}') { i++; continue }
+            if (c != '\\' || i + 1 >= n) return found
+            val k = raw[i + 1]
+            val end = raw.indexOf(';', i)
+            if (end < 0) return found
+            when (k) {
+                'C' -> raw.substring(i + 2, end).trim().toIntOrNull()?.let { if (it in 1..255) found = it }
+                'c' -> raw.substring(i + 2, end).trim().toIntOrNull()?.let { v ->
+                    // \c is a BGR true colour
+                    val r = v and 0xFF; val g = (v shr 8) and 0xFF; val b = (v shr 16) and 0xFF
+                    found = 0xFF000000.toInt() or (r shl 16) or (g shl 8) or b
+                }
+                'f', 'F', 'H', 'W', 'Q', 'T', 'A', 'p' -> {}
+                else -> return found
+            }
+            i = end + 1
+        }
+        return found
+    }
+
     fun mtext(raw: String): String {
         val sb = StringBuilder()
         var i = 0
