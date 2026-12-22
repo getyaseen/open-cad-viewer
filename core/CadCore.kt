@@ -1371,7 +1371,7 @@ class CadCore(private val dp: Float) {
     }
 
     /** New layer: creates it and makes it current. */
-    fun newLayer(name: String, aci: Int = 7) {
+    fun addLayer(name: String, aci: Int = 7) {
         val d = doc ?: return
         val n = name.trim()
         if (n.isEmpty()) return

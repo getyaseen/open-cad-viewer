@@ -877,7 +877,7 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
             guard !n.isEmpty else { return }
             self?.pickColor(title: "Colour of layer \"\(n)\"") { (aci: Int32) in
                 let colour: Int32 = aci == 256 ? 7 : aci
-                self?.core.newLayer(name: n, aci: colour)
+                self?.core.addLayer(name: n, aci: colour)
             }
         }
     }

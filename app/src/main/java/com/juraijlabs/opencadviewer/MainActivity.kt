@@ -501,7 +501,7 @@ class MainActivity : AppCompatActivity() {
     private fun newLayer() {
         askText("New layer name") { name ->
             if (name.isBlank()) return@askText
-            pickColor("Colour of layer \"${name.trim()}\"") { aci -> cad.core.newLayer(name, if (aci == 256) 7 else aci) }
+            pickColor("Colour of layer \"${name.trim()}\"") { aci -> cad.core.addLayer(name, if (aci == 256) 7 else aci) }
         }
     }
 
