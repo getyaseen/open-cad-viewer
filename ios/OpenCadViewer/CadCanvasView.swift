@@ -290,7 +290,9 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
     // A rendered picture of the drawing, reused while panning/zooming so gestures stay smooth.
     private struct SnapState: Equatable {
         let scale: Float; let tx: Float; let ty: Float; let version: Int32; let dark: Bool; let w: CGFloat; let h: CGFloat
+        var cache: Int32 = 0; var parts: Int32 = 0
     }
+    private weak var snapLayout: Layout?
     private var snapshot: UIImage?
     private var snapState: SnapState?
     private var interacting = false
@@ -378,14 +380,27 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
             let oy = CGFloat(core.ty) - CGFloat(st.ty) * k
             drawingLayer.frame = CGRect(x: ox, y: oy, width: st.w * k, height: st.h * k)
         } else {
-            let current = SnapState(scale: core.scale, tx: core.tx, ty: core.ty, version: core.version, dark: core.dark, w: w, h: h)
+            let current = SnapState(scale: core.scale, tx: core.tx, ty: core.ty, version: core.version, dark: core.dark, w: w, h: h,
+                                    cache: core.cacheVersion, parts: core.partCount)
             if snapshot == nil || snapState != current {
                 let format = UIGraphicsImageRendererFormat.default()
                 format.opaque = true
+                // Something was just drawn and nothing else changed: paint only the new objects over the last picture.
+                let old = snapState
+                let onlyNew = old != nil && snapshot != nil && old!.scale == current.scale && old!.tx == current.tx && old!.ty == current.ty &&
+                    old!.dark == current.dark && old!.w == w && old!.h == h && old!.cache == current.cache &&
+                    old!.parts > 0 && old!.parts < current.parts && snapLayout === core.layout
+                let previous = snapshot
                 let img = UIGraphicsImageRenderer(size: CGSize(width: w, height: h), format: format).image { r in
                     let p = CGPainter(ctx: r.cgContext, canvas: self, pixel: pixel)
-                    core.renderView(p: p, s: core.scale, tx: core.tx, ty: core.ty, dark: core.dark, w: Int32(w), h: Int32(h))
+                    if onlyNew, let prev = previous {
+                        prev.draw(in: CGRect(x: 0, y: 0, width: w, height: h))
+                        core.renderAppended(p: p, fromPart: old!.parts, s: core.scale, tx: core.tx, ty: core.ty, dark: core.dark, w: Int32(w), h: Int32(h))
+                    } else {
+                        core.renderView(p: p, s: core.scale, tx: core.tx, ty: core.ty, dark: core.dark, w: Int32(w), h: Int32(h))
+                    }
                 }
+                snapLayout = core.layout
                 snapshot = img
                 snapState = current
                 drawingLayer.contents = img.cgImage

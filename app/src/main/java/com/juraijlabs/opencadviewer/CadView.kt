@@ -261,6 +261,9 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
     private var picVersion = -1
     private var picDark = true
     private var interacting = false
+    private var picParts = 0
+    private var picCache = -1
+    private var picLayout: Layout? = null
     private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
     override fun onDraw(canvas: Canvas) {
@@ -278,10 +281,16 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
             canvas.restore()
         } else {
             if (!fresh || picScale != core.scale || picTx != core.tx || picTy != core.ty) {
+                // Something was just drawn and nothing else changed: paint only the new objects onto the picture.
+                val onlyNew = pic != null && pic.width == w && pic.height == h && picDark == core.dark &&
+                    picScale == core.scale && picTx == core.tx && picTy == core.ty && picCache == core.cacheVersion &&
+                    picLayout === core.layout && picParts in 1 until core.partCount
                 val bmp = if (pic != null && pic.width == w && pic.height == h) pic else {
                     pic?.recycle(); Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 }
-                core.renderView(AndroidPainter(Canvas(bmp)), core.scale, core.tx, core.ty, core.dark, w, h)
+                if (onlyNew) core.renderAppended(AndroidPainter(Canvas(bmp)), picParts, core.scale, core.tx, core.ty, core.dark, w, h)
+                else core.renderView(AndroidPainter(Canvas(bmp)), core.scale, core.tx, core.ty, core.dark, w, h)
+                picParts = core.partCount; picCache = core.cacheVersion; picLayout = core.layout
                 picture = bmp
                 picScale = core.scale; picTx = core.tx; picTy = core.ty
                 picVersion = core.version; picDark = core.dark

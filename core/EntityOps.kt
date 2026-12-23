@@ -130,6 +130,19 @@ object EntityOps {
         return Entity(out)
     }
 
+    /** Replaces the values of the given group codes in an entity's main record (first occurrence each). */
+    fun setValues(e: Entity, values: Map<Int, Double>): Entity {
+        val out = ArrayList<DxfPair>(e.raw.size)
+        val done = HashSet<Int>()
+        var first = true
+        for (q in e.raw) {
+            if (q.code == 0 && out.isNotEmpty()) first = false
+            val v = values[q.code]
+            if (first && v != null && q.code !in done) { out.add(DxfPair(q.code, fmt(v))); done.add(q.code) } else out.add(q)
+        }
+        return Entity(out)
+    }
+
     /** Sets the AutoCAD colour (ACI 1..255, or 256 = ByLayer) of an entity's main record. */
     fun setColor(e: Entity, aci: Int): Entity {
         val out = ArrayList<DxfPair>(e.raw.size + 1)

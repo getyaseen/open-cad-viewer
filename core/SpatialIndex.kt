@@ -60,6 +60,8 @@ internal class GridIndex(
 
 /** Segments of all parts of a batch, numbered, with a grid over them. */
 internal class SegIndex(b: Batch) {
+    /** Parts covered by the grid; parts added later (new drawing) are checked one by one. */
+    val partCount = b.parts.size
     val arrays = ArrayList<FloatArray>()
     val arrayOf: IntArray
     val offsetOf: IntArray
@@ -67,12 +69,12 @@ internal class SegIndex(b: Batch) {
 
     init {
         var total = 0
-        for (part in b.parts) for (fl in part.segMap.values) { arrays.add(fl.a); total += fl.n / 4 }
+        for (part in b.parts.take(partCount)) for (fl in part.segMap.values) { arrays.add(fl.a); total += fl.n / 4 }
         arrayOf = IntArray(total)
         offsetOf = IntArray(total)
         var id = 0
         var ai = 0
-        for (part in b.parts) for (fl in part.segMap.values) {
+        for (part in b.parts.take(partCount)) for (fl in part.segMap.values) {
             var k = 0
             while (k + 3 < fl.n) { arrayOf[id] = ai; offsetOf[id] = k; id++; k += 4 }
             ai++
@@ -87,6 +89,8 @@ internal class SegIndex(b: Batch) {
 
 /** Snap points (float, batch coordinates) and viewport snap points (double, sheet coordinates). */
 internal class PointIndex(b: Batch) {
+    /** Snap points covered by the grid (pairs); later ones are checked one by one. */
+    val pointCount = b.snaps.n / 2
     val grid: GridIndex?
     val vpGrid: GridIndex?
 

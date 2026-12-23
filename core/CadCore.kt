@@ -79,15 +79,25 @@ class Batch {
      * hides what is under it as in AutoCAD. Platforms draw each part with [drawBatch] in turn.
      */
     internal val parts = ArrayList<Batch>()
-    internal val segIndex: SegIndex by lazy { SegIndex(this) }
-    internal val pointIndex: PointIndex by lazy { PointIndex(this) }
+    private var segIdx: SegIndex? = null
+    private var ptIdx: PointIndex? = null
+    internal val segIndex: SegIndex get() = segIdx ?: SegIndex(this).also { segIdx = it }
+    internal val pointIndex: PointIndex get() = ptIdx ?: PointIndex(this).also { ptIdx = it }
+
+    /** Adds [extra]'s parts, snaps and extents (new objects drawn on top); the snap grids are rebuilt when next needed. */
+    internal fun append(extra: Batch) {
+        parts.addAll(extra.parts)
+        snaps.addAll(extra.snaps.toArray())
+        if (extra.minX <= extra.maxX) { ext(extra.minX, extra.minY); ext(extra.maxX, extra.maxY) }
+        // the grids keep covering the old parts; the few new ones are checked directly (no slow rebuild)
+    }
     fun partCount(): Int = parts.size
     fun partAt(i: Int): Batch = parts[i]
     val fills = ArrayList<FillItem>()
     val texts = ArrayList<TextPrim>()
     internal val snaps = FloatList(1024)
     /** Snap points of model geometry seen through layout viewports, kept in double precision. */
-    internal val vpSnaps = DList(1024)
+    internal var vpSnaps = DList(1024)
     var minX = Float.MAX_VALUE; internal set
     var minY = Float.MAX_VALUE; internal set
     var maxX = -Float.MAX_VALUE; internal set
@@ -202,6 +212,8 @@ class CadCore(private val dp: Float) {
     var cacheVersion = 0
         private set
     private val layoutBatches = HashMap<Layout, Batch>()
+    /** Model snap points seen through each layout's viewports (slow to collect; kept until the model changes). */
+    private val layoutVpSnaps = HashMap<Layout, DList>()
 
     private fun redraw() { onRedraw?.invoke() }
     private fun status(s: String) { onStatus?.invoke(s) }
@@ -229,7 +241,7 @@ class CadCore(private val dp: Float) {
         doc = null
         layoutCur = null
         batch = null; modelBatch = null; layoutBatch = null
-        vpBatches.clear(); layoutBatches.clear()
+        vpBatches.clear(); layoutBatches.clear(); layoutVpSnaps.clear()
         selection.clear(); undoStack.clear(); redoStack.clear(); pts.clear(); stroke = null; loupe = null
         marks.clear(); records.clear(); layerHistory.clear()
         cursor = null; cursorPoint = null; offsetEnt = null
@@ -244,6 +256,7 @@ class CadCore(private val dp: Float) {
 
     fun selectTool(t: Int) {
         if (tool == POLYLINE && pts.size >= 2) commitPolyline(false)
+        lastAim = null
         tool = t
         pts.clear(); stroke = null; loupe = null; offsetEnt = null
         hint()
@@ -334,6 +347,7 @@ class CadCore(private val dp: Float) {
         modelBatch = makeBatch(modelPrims(d, emptySet()), emptySet())
         vpBatches.clear()
         layoutBatches.clear()
+        layoutVpSnaps.clear()
         cacheVersion++
         select()
     }
@@ -355,6 +369,7 @@ class CadCore(private val dp: Float) {
                 }
                 l.limits?.let { lb.ext(it[0].toFloat(), it[1].toFloat()); lb.ext(it[2].toFloat(), it[3].toFloat()) }
                 // Snap to model geometry seen through each viewport, not only to the sheet's own lines.
+                layoutVpSnaps[l]?.let { lb.vpSnaps = it; return@getOrPut lb }
                 for (vp in l.viewports) {
                     val vb = vpBatch(d, vp) ?: continue
                     val px = vp.cx - vp.k * (vp.mx - d.originX)
@@ -368,6 +383,7 @@ class CadCore(private val dp: Float) {
                         i += 2
                     }
                 }
+                layoutVpSnaps[l] = lb.vpSnaps
                 lb
             }
             layoutBatch = lb
@@ -443,6 +459,18 @@ class CadCore(private val dp: Float) {
     fun renderOverlays(p: Painter) = drawOverlays(p)
 
     /** Draws the drawing (no overlays) with any view; used for the screen, magnifier, PNG and PDF. */
+    /** Number of drawing parts in the current view; grows by the new objects when something is drawn. */
+    val partCount: Int get() = batch?.parts?.size ?: 0
+
+    /**
+     * Draws only the parts from [fromPart] on (objects just drawn), on top of a picture of the view made earlier,
+     * so adding a line doesn't redraw the whole drawing.
+     */
+    fun renderAppended(p: Painter, fromPart: Int, s: Float, tx: Float, ty: Float, dark: Boolean, w: Int, h: Int) {
+        val b = batch ?: return
+        for (i in fromPart until b.parts.size) p.drawBatch(b.parts[i], s, tx, ty, dark, w, h)
+    }
+
     fun renderView(p: Painter, s: Float, tx: Float, ty: Float, dark: Boolean, w: Int, h: Int) {
         val d = doc
         val l = layoutCur
@@ -761,6 +789,7 @@ class CadCore(private val dp: Float) {
         val c = cursorScreen(x, y)
         cursor = c
         cursorPoint = snap(c[0], c[1])
+        lastAim = cursorPoint
         val last = pts.lastOrNull()
         val q = cursorPoint!!
         when {
@@ -1018,6 +1047,16 @@ class CadCore(private val dp: Float) {
                 if (d2 < best) { best = d2; hitD = doubleArrayOf(a[2 * i].toDouble(), a[2 * i + 1].toDouble()) }
             }
         }
+        run {
+            // snap points added after the grid was built (objects just drawn)
+            val a = b.snaps.a
+            for (i in pi.pointCount until b.snaps.n / 2) {
+                val dx = a[2 * i] * scale + tx - x
+                val dy = -a[2 * i + 1] * scale + ty - y
+                val d2 = dx * dx + dy * dy
+                if (d2 < best) { best = d2; hitD = doubleArrayOf(a[2 * i].toDouble(), a[2 * i + 1].toDouble()) }
+            }
+        }
         pi.vpGrid?.let { g ->
             val va = b.vpSnaps.a
             g.query(px0 - tol, py0 - tol, px0 + tol, py0 + tol) { i ->
@@ -1032,7 +1071,22 @@ class CadCore(private val dp: Float) {
         val lineTol = (12 * dp / scale).toDouble()
         var bestD = lineTol
         var hit: DoubleArray? = null
-        fun scan(si: SegIndex, k2: Double, ox: Double, oy: Double) {
+        fun scanSeg(arr: FloatArray, o: Int, k2: Double, ox: Double, oy: Double) {
+            val ax = arr[o] * k2 + ox; val ay = arr[o + 1] * k2 + oy
+            val ex = arr[o + 2] * k2 + ox; val ey = arr[o + 3] * k2 + oy
+            val vx = ex - ax; val vy = ey - ay
+            val l2 = vx * vx + vy * vy
+            val t = if (l2 == 0.0) 0.0 else (((p[0] - ax) * vx + (p[1] - ay) * vy) / l2).coerceIn(0.0, 1.0)
+            val qx = ax + t * vx; val qy = ay + t * vy
+            val dd = hypot(p[0] - qx, p[1] - qy)
+            if (dd < bestD) { bestD = dd; hit = doubleArrayOf(qx, qy) }
+        }
+        fun scan(b2: Batch, si: SegIndex, k2: Double, ox: Double, oy: Double) {
+            // parts drawn after the grid was built
+            for (pi2 in si.partCount until b2.parts.size) for (fl in b2.parts[pi2].segMap.values) {
+                var o = 0
+                while (o + 3 < fl.n) { scanSeg(fl.a, o, k2, ox, oy); o += 4 }
+            }
             val g = si.grid ?: return
             // query in batch coordinates: batch -> local = arr * k2 + (ox, oy)
             val bx = ((p[0] - ox) / k2).toFloat(); val by = ((p[1] - oy) / k2).toFloat()
@@ -1049,7 +1103,7 @@ class CadCore(private val dp: Float) {
                 if (dd < bestD) { bestD = dd; hit = doubleArrayOf(qx, qy) }
             }
         }
-        scan(b.segIndex, 1.0, 0.0, 0.0)
+        scan(b, b.segIndex, 1.0, 0.0, 0.0)
         val d = doc
         val l = layoutCur
         if (d != null && l != null) {
@@ -1059,7 +1113,7 @@ class CadCore(private val dp: Float) {
                 if (vb != null) {
                     val px = vp.cx - vp.k * (vp.mx - d.originX)
                     val py = vp.cy - vp.k * (vp.my - d.originY)
-                    scan(vb.segIndex, vp.k, px, py)
+                    scan(vb, vb.segIndex, vp.k, px, py)
                 }
             }
         }
@@ -1261,7 +1315,38 @@ class CadCore(private val dp: Float) {
         val d = doc ?: return
         pushUndo()
         d.entities.add(e)
-        edited()
+        added(listOf(e))
+    }
+
+    /**
+     * Fast path after new objects were added: only they are prepared and laid on top of the drawing, instead of
+     * rebuilding the whole drawing (which made drawing on big files slow). Undo and edits still rebuild fully.
+     */
+    private fun added(list: List<Entity>) {
+        val d = doc ?: return
+        val mb = modelBatch
+        d.modified = true
+        if (list.any { it.paper }) {
+            // objects on the layout: their drawing is laid on top of the layout's
+            for (l in d.layouts) if (l.editable) {
+                l.entities = d.entities.filter { it.paper }
+                val newPrims = list.filter { it.paper }.flatMap { PrimBuilder(d).build(it, Mat2.I, true) }
+                l.prims = l.prims?.let { it + newPrims }
+                val lb = layoutBatches[l]
+                if (lb != null) lb.append(makeBatch(newPrims.asSequence(), emptySet())) else layoutBatches.remove(l)
+            }
+            select()
+        } else if (mb != null) {
+            val extra = makeBatch(list.asSequence().filter { !d.hidden(it) && d.layer(it.layerName).visible }
+                .flatMap { d.primsOf(it).asSequence() }, emptySet())
+            mb.append(extra)
+            for ((frozen, vb) in vpBatches) {
+                vb.append(makeBatch(list.asSequence().filter { !d.hidden(it) && d.layer(it.layerName).visible && it.layerName !in frozen }
+                    .flatMap { d.primsOf(it).asSequence() }, frozen))
+            }
+            select()
+        } else rebuild()
+        onEdited?.invoke()
     }
 
     /**
@@ -1390,7 +1475,7 @@ class CadCore(private val dp: Float) {
         if (list.isEmpty()) return
         pushUndo()
         d.entities.addAll(list)
-        edited()
+        added(list)
     }
 
     /** Applies [f] to every selected object as one undoable edit. */
@@ -1416,6 +1501,117 @@ class CadCore(private val dp: Float) {
         editSelection { EntityOps.setColor(it, aci) }
         status("Colour changed on $n object${if (n == 1) "" else "s"}")
         redraw()
+    }
+
+    /** Where the drag cursor last pointed (gives the direction for a typed length). */
+    private var lastAim: DoubleArray? = null
+
+    /**
+     * Reads a typed length such as "5m", "5000", "12.5 ft", "3'" or "250 cm", with an optional angle after "<"
+     * ("5m<90"). Returns [length in drawing units, angle in degrees or NaN]; no unit = the unit shown in measurements.
+     */
+    private fun parseLength(text: String): DoubleArray? {
+        val t = text.trim().lowercase().replace(',', '.')
+        val parts = t.split('<')
+        val m = Regex("""^\s*([0-9]*\.?[0-9]+)\s*(mm|cm|m|in|"|ft|')?\s*$""").find(parts[0]) ?: return null
+        val v = m.groupValues[1].toDoubleOrNull() ?: return null
+        val unit = when (m.groupValues[2]) { "\"" -> "in"; "'" -> "ft"; else -> m.groupValues[2] }
+        val drawing = drawingUnit().ifEmpty { "mm" }
+        val typed = unit.ifEmpty { showUnit.ifEmpty { drawing } }
+        val a = UNIT_MM[typed]; val b = UNIT_MM[drawing]
+        val len = if (a != null && b != null) v * a / b else v
+        val ang = parts.getOrNull(1)?.trim()?.removeSuffix("°")?.toDoubleOrNull() ?: Double.NaN
+        return doubleArrayOf(len, ang)
+    }
+
+    /** Drawing units to the current space (sheet units through a viewport on a layout). */
+    private fun toSpace(len: Double, at: DoubleArray): Double {
+        if (layoutCur == null) return len
+        val vp = measureVp(listOf(at)) ?: return len
+        return len * vp.k
+    }
+
+    /**
+     * The "Length" button: type an exact size (5m, 5000, 12 ft, with "<angle" if wanted).
+     * Line / Polyline: the next segment from the last point (direction = where the cursor last pointed);
+     * Circle: the radius; Rectangle: "width x height". With one line, circle or arc selected: changes its size.
+     */
+    fun enterLength() {
+        val d = doc ?: return
+        val single = selection.singleOrNull()
+        if (tool in setOf(LINE, POLYLINE, CIRCLE, RECT) && pts.isNotEmpty()) {
+            val title = when (tool) {
+                CIRCLE -> "Radius (e.g. 2.5m or 2500)"
+                RECT -> "Width x height (e.g. 5m x 3m)"
+                else -> "Length (e.g. 5m, 5000, 12ft; angle: 5m<90)"
+            }
+            onAskText?.invoke(title) { str -> applyTypedLength(d, str) }
+            return
+        }
+        if (single != null && single.type in setOf("LINE", "CIRCLE", "ARC") && layoutCur == null) {
+            onAskText?.invoke(if (single.type == "LINE") "New length of the line (e.g. 5m)" else "New radius (e.g. 2.5m)") { str ->
+                val v = parseLength(str)?.get(0)
+                if (v == null || v <= 0) { status("Type a length such as 5m or 5000"); return@invoke }
+                val s0 = single.subs[0]
+                val e2 = if (single.type == "LINE") {
+                    val x1 = s0.d(10); val y1 = s0.d(20); val x2 = s0.d(11); val y2 = s0.d(21)
+                    val l = hypot(x2 - x1, y2 - y1).let { if (it == 0.0) 1.0 else it }
+                    EntityOps.setValues(single, mapOf(11 to x1 + (x2 - x1) / l * v, 21 to y1 + (y2 - y1) / l * v))
+                } else EntityOps.setValues(single, mapOf(40 to v))
+                editSelection { if (it === single) e2 else it }
+                status(if (single.type == "LINE") "Line is now ${lenText(v)} (start point kept)" else "Radius is now ${lenText(v)}")
+                redraw()
+            }
+            return
+        }
+        status("Start a line, polyline, circle or rectangle (tap its first point), or select one line or circle, then tap Length")
+    }
+
+    private fun applyTypedLength(d: CadDocument, str: String) {
+        val ox = if (layoutCur != null) 0.0 else d.originX
+        val oy = if (layoutCur != null) 0.0 else d.originY
+        val start = pts.lastOrNull() ?: return
+        if (tool == RECT) {
+            val nums = str.lowercase().split('x', '*', '×').mapNotNull { parseLength(it)?.get(0) }
+            if (nums.size != 2 || nums[0] <= 0 || nums[1] <= 0) { status("Type width x height, e.g. 5m x 3m"); return }
+            val aim = lastAim
+            val sxn = if (aim != null && aim[0] < start[0]) -1 else 1
+            val syn = if (aim != null && aim[1] < start[1]) -1 else 1
+            val w = toSpace(nums[0], start) * sxn; val h = toSpace(nums[1], start) * syn
+            val x0 = minOf(start[0], start[0] + w) + ox; val x1 = maxOf(start[0], start[0] + w) + ox
+            val y0 = minOf(start[1], start[1] + h) + oy; val y1 = maxOf(start[1], start[1] + h) + oy
+            pts.clear()
+            d.ensureLayer("MARKUP", 1)
+            add(EntityOps.polyline(d, doubleArrayOf(x0, y0, x1, y0, x1, y1, x0, y1), "0", drawColor, closed = true))
+            status("Rectangle ${lenText(nums[0])} x ${lenText(nums[1])} added")
+            return
+        }
+        val r = parseLength(str)
+        if (r == null || r[0] <= 0) { status("Type a length such as 5m, 5000 or 12ft"); return }
+        val len = toSpace(r[0], start)
+        if (tool == CIRCLE) {
+            pts.clear()
+            add(EntityOps.circle(d, start[0] + ox, start[1] + oy, len, "0", drawColor))
+            status("Circle with radius ${lenText(r[0])} added. Tap a new centre")
+            return
+        }
+        // direction: typed angle, else towards the cursor, else along the previous segment, else to the right
+        val ang = when {
+            !r[1].isNaN() -> r[1] * PI / 180
+            lastAim != null && hypot(lastAim!![0] - start[0], lastAim!![1] - start[1]) > 0 -> atan2(lastAim!![1] - start[1], lastAim!![0] - start[0])
+            pts.size >= 2 -> atan2(start[1] - pts[pts.size - 2][1], start[0] - pts[pts.size - 2][0])
+            else -> 0.0
+        }
+        val end = doubleArrayOf(start[0] + len * cos(ang), start[1] + len * sin(ang))
+        if (tool == POLYLINE) {
+            pts.add(end)
+            status("Segment ${lenText(r[0])} added (${pts.size} points). Type the next length or tap; tap the last point again to finish")
+            redraw()
+            return
+        }
+        add(EntityOps.line(d, start[0] + ox, start[1] + oy, end[0] + ox, end[1] + oy, "0", drawColor))
+        pts.clear(); pts.add(end)
+        status("Line ${lenText(r[0])} at ${fixed(ang * 180 / PI, 1)}° added. Type the next length, or tap. Select it and tap Length to change it")
     }
 
     private var contTotal = 0.0
@@ -1607,7 +1803,7 @@ class CadCore(private val dp: Float) {
                     val a = pts.last()
                     add(EntityOps.line(d, a[0] + ox, a[1] + oy, p[0] + ox, p[1] + oy, "0", drawColor))
                     pts.clear(); pts.add(p)
-                    status("Line added (${lenText(hypot(p[0] - a[0], p[1] - a[1]))}). Tap the next point, or pick another tool to stop")
+                    status("Line added (${lenText(modelLen(hypot(p[0] - a[0], p[1] - a[1]), listOf(a, p)))}). Tap the next point, type a length with Length, or pick another tool to stop")
                 }
             }
             CIRCLE -> {

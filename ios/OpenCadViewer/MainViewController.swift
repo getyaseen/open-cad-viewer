@@ -189,9 +189,11 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
                                                                    t("Revcloud", 18), t("Rectangle", 17),
                                                                    a("Colour") { [weak self] in self?.pickColor(title: "Markup colour") { self?.core.markupColor = $0 } }]),
             Cat(label: "Draw", icon: "pencil", tools: [t("Polyline", 21), t("Line", 7), t("Text", 9), t("Circle", 8), t("Arc", 22),
-                                                        t("Rectangle", 17), t("Ellipse", 23), t("Sketch", 5), t("Leader", 19), t("Revcloud", 18)]),
+                                                        t("Rectangle", 17), t("Ellipse", 23), t("Sketch", 5), t("Leader", 19), t("Revcloud", 18),
+                                                        a("Length 123") { [weak self] in self?.core.enterLength() }]),
             Cat(label: "Edit", icon: "square.and.pencil", tools: [t("Pan", 0), t("Select", 1), t("Move", 10), t("Copy", 11),
                                                               t("Rotate", 15), t("Scale", 16), t("Offset", 29),
+                                                              a("Length 123") { [weak self] in self?.core.enterLength() },
                                                               a("Delete") { [weak self] in self?.core.deleteSelection() }]),
             Cat(label: "Layer", icon: "square.3.stack.3d", tools: [
                 a("Layer List") { [weak self] in self?.showLayers() },
