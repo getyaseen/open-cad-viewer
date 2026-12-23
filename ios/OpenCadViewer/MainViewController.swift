@@ -4,7 +4,9 @@ import UniformTypeIdentifiers
 import OcvCore
 
 final class MainViewController: UIViewController, UIDocumentPickerDelegate {
-    private let lengthButton = UIButton(type: .system)
+    private let sizePanel = UIStackView()
+    private var sizeFields: [UITextField] = []
+    private var sizePanelTool: Int32 = -1
 
     private let core = CadCore(dp: 1)
     private lazy var canvas = CadCanvasView(core: core)
@@ -46,20 +48,25 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
 
         core.onStatus = { [weak self] s in
             self?.statusLabel.text = s
-            self?.lengthButton.isHidden = !(self?.core.canTypeLength() ?? false)
+            self?.updateSizePanel()
         }
-        // Floating "Type length" button, shown on the drawing as soon as a line/circle/rectangle has its first point
-        var cfg = UIButton.Configuration.filled()
-        cfg.title = "123  Type length"
-        cfg.cornerStyle = .capsule
-        lengthButton.configuration = cfg
-        lengthButton.isHidden = true
-        lengthButton.translatesAutoresizingMaskIntoConstraints = false
-        lengthButton.addAction(UIAction { [weak self] _ in self?.core.enterLength() }, for: .touchUpInside)
-        view.addSubview(lengthButton)
+        // Side panel for exact sizes (Line, Polyline, Circle, Rectangle): type the value, tap OK, and the shape is
+        // drawn from the start point (already tapped, or the next tap). Tapping two points still draws by hand.
+        sizePanel.axis = .vertical
+        sizePanel.spacing = 6
+        sizePanel.isLayoutMarginsRelativeArrangement = true
+        sizePanel.layoutMargins = UIEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+        sizePanel.backgroundColor = UIColor(red: 0.12, green: 0.12, blue: 0.14, alpha: 0.95)
+        sizePanel.layer.cornerRadius = 14
+        sizePanel.layer.borderWidth = 1
+        sizePanel.layer.borderColor = UIColor(white: 0.25, alpha: 1).cgColor
+        sizePanel.isHidden = true
+        sizePanel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(sizePanel)
         NSLayoutConstraint.activate([
-            lengthButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            lengthButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 72),
+            sizePanel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -8),
+            sizePanel.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor),
+            sizePanel.widthAnchor.constraint(equalToConstant: 175),
         ])
         core.onEdited = { [weak self] in self?.updateTitle() }
         core.onAskText = { [weak self] title, cb in
@@ -70,6 +77,55 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         core.showUnit = defaults.string(forKey: "showUnit") ?? ""
         if defaults.object(forKey: "decimals") != nil { core.decimals = Int32(defaults.integer(forKey: "decimals")) }
         statusLabel.text = "Open a DWG or DXF drawing to start"
+    }
+
+    private func updateSizePanel() {
+        let labels = core.panelLabels()
+        if labels.isEmpty { sizePanel.isHidden = true; sizePanelTool = -1; return }
+        if sizePanelTool != core.tool {
+            sizePanelTool = core.tool
+            sizePanel.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            sizeFields.removeAll()
+            let t = UILabel()
+            t.text = core.panelTitle()
+            t.font = .boldSystemFont(ofSize: 15)
+            t.textColor = .white
+            sizePanel.addArrangedSubview(t)
+            for label in labels {
+                let l = UILabel()
+                l.text = label
+                l.font = .systemFont(ofSize: 12)
+                l.textColor = UIColor(white: 0.7, alpha: 1)
+                l.adjustsFontSizeToFitWidth = true
+                sizePanel.addArrangedSubview(l)
+                let f = UITextField()
+                f.borderStyle = .roundedRect
+                f.autocorrectionType = .no
+                f.autocapitalizationType = .none
+                f.keyboardType = .numbersAndPunctuation
+                f.returnKeyType = .done
+                f.addAction(UIAction { [weak self] _ in self?.applySizePanel() }, for: .editingDidEndOnExit)
+                sizeFields.append(f)
+                sizePanel.addArrangedSubview(f)
+            }
+            var cfg = UIButton.Configuration.filled()
+            cfg.title = "OK"
+            let ok = UIButton(configuration: cfg)
+            ok.addAction(UIAction { [weak self] _ in self?.applySizePanel() }, for: .touchUpInside)
+            sizePanel.addArrangedSubview(ok)
+            let hint = UILabel()
+            hint.text = "Or tap two points to draw by hand"
+            hint.font = .systemFont(ofSize: 11)
+            hint.textColor = UIColor(white: 0.55, alpha: 1)
+            hint.numberOfLines = 0
+            sizePanel.addArrangedSubview(hint)
+        }
+        sizePanel.isHidden = false
+    }
+
+    private func applySizePanel() {
+        view.endEditing(true)
+        core.applyPanel(values: sizeFields.map { $0.text ?? "" })
     }
 
     override func viewDidAppear(_ animated: Bool) {

@@ -59,19 +59,63 @@ class MainActivity : AppCompatActivity() {
         progress = findViewById(R.id.progress)
         status = findViewById(R.id.status)
 
-        // Floating "Type length" button, shown whenever Line, Polyline, Circle or Rectangle is active
-        val lenBtn = com.google.android.material.button.MaterialButton(this).apply {
-            text = "123  Type length"
-            isAllCaps = false
+        // Side panel for exact sizes: shown with Line, Polyline, Circle and Rectangle. Type the value, tap OK,
+        // and the shape is drawn from the start point (already tapped, or the next tap). Tapping two points still works.
+        val dpx = resources.displayMetrics.density
+        val panel = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding((12 * dpx).toInt(), (10 * dpx).toInt(), (12 * dpx).toInt(), (10 * dpx).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xEE1E1F24.toInt()); cornerRadius = 14 * dpx; setStroke((1 * dpx).toInt(), 0xFF3A3B42.toInt())
+            }
+            elevation = 8 * dpx
             visibility = View.GONE
-            setOnClickListener { cad.core.enterLength() }
         }
-        (cad.parent as android.widget.FrameLayout).addView(lenBtn, android.widget.FrameLayout.LayoutParams(
-            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT, android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
-            android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL).apply { topMargin = (64 * resources.displayMetrics.density).toInt() })
+        (cad.parent as android.widget.FrameLayout).addView(panel, android.widget.FrameLayout.LayoutParams(
+            (175 * dpx).toInt(), android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+            android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL).apply { marginEnd = (8 * dpx).toInt() })
+        var panelTool = -1
+        val fields = ArrayList<android.widget.EditText>()
+        fun buildPanel() {
+            panel.removeAllViews(); fields.clear()
+            panel.addView(android.widget.TextView(this).apply {
+                text = cad.core.panelTitle(); setTextColor(0xFFFFFFFF.toInt()); textSize = 15f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            })
+            for (label in cad.core.panelLabels()) {
+                panel.addView(android.widget.TextView(this).apply {
+                    text = label; setTextColor(0xFFB0B3BA.toInt()); textSize = 12f; setPadding(0, (8 * dpx).toInt(), 0, 0)
+                })
+                val et = android.widget.EditText(this).apply {
+                    setSingleLine(); textSize = 16f; setTextColor(0xFFFFFFFF.toInt())
+                    inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                    imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                }
+                fields.add(et); panel.addView(et)
+            }
+            val ok = com.google.android.material.button.MaterialButton(this).apply {
+                text = "OK"; isAllCaps = false
+                setOnClickListener {
+                    cad.core.applyPanel(fields.map { it.text.toString() })
+                    (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                        .hideSoftInputFromWindow(panel.windowToken, 0)
+                    fields.forEach { it.clearFocus() }
+                }
+            }
+            fields.lastOrNull()?.setOnEditorActionListener { _, _, _ -> ok.performClick(); true }
+            panel.addView(ok, android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT)
+                .apply { topMargin = (8 * dpx).toInt() })
+            panel.addView(android.widget.TextView(this).apply {
+                text = "Or tap two points to draw by hand"; setTextColor(0xFF8A8D94.toInt()); textSize = 11f
+            })
+        }
         cad.onStatus = {
             status.text = it
-            lenBtn.visibility = if (cad.core.canTypeLength()) View.VISIBLE else View.GONE
+            val show = cad.core.panelLabels().isNotEmpty()
+            if (show && panelTool != cad.core.tool) { panelTool = cad.core.tool; buildPanel() }
+            if (!show) panelTool = -1
+            panel.visibility = if (show) View.VISIBLE else View.GONE
         }
         getPreferences(MODE_PRIVATE).let {
             cad.core.showUnit = it.getString("showUnit", "") ?: ""

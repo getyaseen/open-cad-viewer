@@ -257,6 +257,7 @@ class CadCore(private val dp: Float) {
     fun selectTool(t: Int) {
         if (tool == POLYLINE && pts.size >= 2) commitPolyline(false)
         lastAim = null
+        pendingSize = null
         tool = t
         pts.clear(); stroke = null; loupe = null; offsetEnt = null
         hint()
@@ -1532,6 +1533,54 @@ class CadCore(private val dp: Float) {
     }
 
     /** True while a line, polyline, circle or rectangle has its first point: the app then shows a "Type length" button. */
+    private val SIZE_TOOLS = setOf(LINE, POLYLINE, CIRCLE, RECT)
+    /** Size typed in the side panel before any point was tapped; drawn from the next tapped point. */
+    private var pendingSize: String? = null
+
+    /** Labels of the side panel's boxes for the current tool (empty: no panel). */
+    fun panelLabels(): List<String> = when (tool) {
+        LINE, POLYLINE -> listOf("Length (e.g. 5m, 5000)", "Angle ° (0 right, 90 up)")
+        CIRCLE -> listOf("Radius (e.g. 2.5m)")
+        RECT -> listOf("Width (e.g. 5m)", "Height (e.g. 3m)")
+        else -> emptyList()
+    }
+
+    fun panelTitle(): String = when (tool) {
+        LINE -> "Exact line"; POLYLINE -> "Exact segment"; CIRCLE -> "Exact circle"; RECT -> "Exact rectangle"; else -> ""
+    }
+
+    /**
+     * OK in the side panel. With a start point already tapped the shape is drawn at once (direction: angle box,
+     * else where the cursor pointed, else to the right). Otherwise it is drawn from the next tapped point.
+     */
+    fun applyPanel(values: List<String>) {
+        val d = doc ?: return
+        if (tool !in SIZE_TOOLS) return
+        val v0 = values.getOrNull(0)?.trim().orEmpty()
+        val v1 = values.getOrNull(1)?.trim().orEmpty()
+        val a = parseLength(v0)?.get(0)
+        if (a == null || a <= 0) { status("Type a size such as 5m, 5000 or 12ft"); return }
+        val str = when (tool) {
+            RECT -> {
+                val b = parseLength(v1)?.get(0)
+                if (b == null || b <= 0) { status("Type the height too, e.g. 3m"); return }
+                "$v0 x $v1"
+            }
+            CIRCLE -> v0
+            else -> {
+                if (v1.isNotEmpty() && v1.replace("°", "").trim().toDoubleOrNull() == null) { status("Angle must be a number, e.g. 90"); return }
+                if (v1.isEmpty()) v0 else v0 + "<" + v1.replace("°", "").trim()
+            }
+        }
+        if (pts.isNotEmpty()) { applyTypedLength(d, str); redraw(); return }
+        pendingSize = str
+        status(when (tool) {
+            CIRCLE -> "Now tap the centre: a circle of radius ${lenText(a)} is drawn there"
+            RECT -> "Now tap the first corner: the rectangle is drawn from there"
+            else -> "Now tap the start point: a ${lenText(a)} line is drawn from there" + (if (v1.isEmpty()) " to the right" else " at $v1°")
+        })
+    }
+
     fun canTypeLength(): Boolean = doc != null && tool in setOf(LINE, POLYLINE, CIRCLE, RECT)
 
     /**
@@ -1619,7 +1668,7 @@ class CadCore(private val dp: Float) {
         }
         add(EntityOps.line(d, start[0] + ox, start[1] + oy, end[0] + ox, end[1] + oy, "0", drawColor))
         pts.clear(); pts.add(end)
-        status("Line ${lenText(r[0])} at ${fixed(ang * 180 / PI, 1)}° added. Type the next length, or tap. Select it and tap Length to change it")
+        status("Line ${lenText(r[0])} at ${fixed(ang * 180 / PI, 1)}° added. Type the next size in the panel and tap OK, or tap a point. Drag its end to adjust")
     }
 
     private var contTotal = 0.0
@@ -1703,6 +1752,14 @@ class CadCore(private val dp: Float) {
         val ox = if (inLayout) 0.0 else d.originX
         val oy = if (inLayout) 0.0 else d.originY
         val mk = markupColor
+        val pend = pendingSize
+        if (pend != null && pts.isEmpty() && tool in SIZE_TOOLS) {
+            // A size was typed in the side panel first: this tap is the start point, the shape is drawn now.
+            pts.add(snap(x, y)); lastAim = null; pendingSize = null
+            applyTypedLength(d, pend)
+            redraw()
+            return
+        }
         when (tool) {
             SELECT -> {
                 val e = hit(x, y)
