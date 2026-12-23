@@ -59,7 +59,7 @@ class MainActivity : AppCompatActivity() {
         progress = findViewById(R.id.progress)
         status = findViewById(R.id.status)
 
-        // Floating "Type length" button, shown on the drawing as soon as a line/circle/rectangle has its first point
+        // Floating "Type length" button, shown whenever Line, Polyline, Circle or Rectangle is active
         val lenBtn = com.google.android.material.button.MaterialButton(this).apply {
             text = "123  Type length"
             isAllCaps = false

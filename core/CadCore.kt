@@ -956,8 +956,8 @@ class CadCore(private val dp: Float) {
             COORD -> "Tap a point to read its X and Y.$hold"
             PEN -> "Draw with one finger. Use two fingers to zoom"
             NOTE -> "Tap where the note should go"
-            LINE -> "Tap the start point.$hold"
-            CIRCLE -> "Tap the centre"
+            LINE -> "Tap the start point, then \"123 Type length\" (top) for an exact length like 5m.$hold"
+            CIRCLE -> "Tap the centre, then \"123 Type length\" (top) for an exact radius, or tap a second point"
             TEXT -> "Tap where the text should go"
             ANGLE -> "Tap a point on the first side, then the corner, then a point on the second side.$hold"
             RADIUS -> "Tap a circle or arc to read its radius, diameter and length"
@@ -1532,7 +1532,7 @@ class CadCore(private val dp: Float) {
     }
 
     /** True while a line, polyline, circle or rectangle has its first point: the app then shows a "Type length" button. */
-    fun canTypeLength(): Boolean = doc != null && tool in setOf(LINE, POLYLINE, CIRCLE, RECT) && pts.isNotEmpty()
+    fun canTypeLength(): Boolean = doc != null && tool in setOf(LINE, POLYLINE, CIRCLE, RECT)
 
     /**
      * The "Length" button: type an exact size (5m, 5000, 12 ft, with "<angle" if wanted).
@@ -1565,6 +1565,11 @@ class CadCore(private val dp: Float) {
                 status(if (single.type == "LINE") "Line is now ${lenText(v)} (start point kept)" else "Radius is now ${lenText(v)}")
                 redraw()
             }
+            return
+        }
+        if (tool in setOf(LINE, POLYLINE, CIRCLE, RECT)) {
+            status(if (tool == CIRCLE) "First tap the centre, then tap \"123 Type length\" and enter the radius"
+                   else "First tap the start point, then tap \"123 Type length\" and enter the size (e.g. 5m, or 5m<90 for straight up)")
             return
         }
         status("Start a line, polyline, circle or rectangle (tap its first point), or select one line or circle, then tap Length")
