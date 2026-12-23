@@ -59,7 +59,20 @@ class MainActivity : AppCompatActivity() {
         progress = findViewById(R.id.progress)
         status = findViewById(R.id.status)
 
-        cad.onStatus = { status.text = it }
+        // Floating "Type length" button, shown on the drawing as soon as a line/circle/rectangle has its first point
+        val lenBtn = com.google.android.material.button.MaterialButton(this).apply {
+            text = "123  Type length"
+            isAllCaps = false
+            visibility = View.GONE
+            setOnClickListener { cad.core.enterLength() }
+        }
+        (cad.parent as android.widget.FrameLayout).addView(lenBtn, android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT, android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+            android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL).apply { topMargin = (64 * resources.displayMetrics.density).toInt() })
+        cad.onStatus = {
+            status.text = it
+            lenBtn.visibility = if (cad.core.canTypeLength()) View.VISIBLE else View.GONE
+        }
         getPreferences(MODE_PRIVATE).let {
             cad.core.showUnit = it.getString("showUnit", "") ?: ""
             cad.core.decimals = it.getInt("decimals", 2)

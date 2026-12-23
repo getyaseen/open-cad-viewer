@@ -1531,6 +1531,9 @@ class CadCore(private val dp: Float) {
         return len * vp.k
     }
 
+    /** True while a line, polyline, circle or rectangle has its first point: the app then shows a "Type length" button. */
+    fun canTypeLength(): Boolean = doc != null && tool in setOf(LINE, POLYLINE, CIRCLE, RECT) && pts.isNotEmpty()
+
     /**
      * The "Length" button: type an exact size (5m, 5000, 12 ft, with "<angle" if wanted).
      * Line / Polyline: the next segment from the last point (direction = where the cursor last pointed);

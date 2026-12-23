@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 import OcvCore
 
 final class MainViewController: UIViewController, UIDocumentPickerDelegate {
+    private let lengthButton = UIButton(type: .system)
 
     private let core = CadCore(dp: 1)
     private lazy var canvas = CadCanvasView(core: core)
@@ -43,7 +44,23 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         buildTools()
         buildHome()
 
-        core.onStatus = { [weak self] s in self?.statusLabel.text = s }
+        core.onStatus = { [weak self] s in
+            self?.statusLabel.text = s
+            self?.lengthButton.isHidden = !(self?.core.canTypeLength() ?? false)
+        }
+        // Floating "Type length" button, shown on the drawing as soon as a line/circle/rectangle has its first point
+        var cfg = UIButton.Configuration.filled()
+        cfg.title = "123  Type length"
+        cfg.cornerStyle = .capsule
+        lengthButton.configuration = cfg
+        lengthButton.isHidden = true
+        lengthButton.translatesAutoresizingMaskIntoConstraints = false
+        lengthButton.addAction(UIAction { [weak self] _ in self?.core.enterLength() }, for: .touchUpInside)
+        view.addSubview(lengthButton)
+        NSLayoutConstraint.activate([
+            lengthButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            lengthButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 72),
+        ])
         core.onEdited = { [weak self] in self?.updateTitle() }
         core.onAskText = { [weak self] title, cb in
             let numeric = title.hasPrefix("Rotate") || title.hasPrefix("Scale") || title.hasPrefix("Offset")
