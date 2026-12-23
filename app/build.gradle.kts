@@ -17,7 +17,7 @@ android {
         targetSdk = 34
         // Every workflow run gets a higher version code, so Play accepts each upload.
         versionCode = (System.getenv("BUILD_NUMBER")?.toIntOrNull() ?: 0) + 10
-        versionName = "1.5.2"
+        versionName = "1.5.3"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }

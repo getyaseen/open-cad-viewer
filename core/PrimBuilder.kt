@@ -303,11 +303,22 @@ class PrimBuilder(private val doc: CadDocument) {
             val cs = s.d(44)
             val rs = s.d(45)
             val pre = o * Mat2.t(s.d(10), s.d(20)) * Mat2.r(rot)
+            val clip = if (doc.clips.isEmpty()) null else s.s(360)?.trim()?.let { doc.clips[it] }
             for (r in 0 until rows) for (c in 0 until cols) {
                 val mi = pre * Mat2.t(c * cs, r * rs) * Mat2.s(sx, sy) * Mat2.t(-b.bx, -b.by)
+                val start = out.size
                 for (be in b.entities) {
                     if (be.type == "ATTDEF") continue
                     emit(be.subs, mi, layer, color, lt, depth + 1)
+                }
+                if (clip != null) {
+                    // XCLIP: keep only what lies inside the clip outline (block coordinates -> drawing).
+                    val poly = FloatArray(clip.size)
+                    for (k in 0 until clip.size / 2) {
+                        poly[2 * k] = mi.x(clip[2 * k], clip[2 * k + 1]).toFloat()
+                        poly[2 * k + 1] = mi.y(clip[2 * k], clip[2 * k + 1]).toFloat()
+                    }
+                    Clipper.apply(out, start, poly)
                 }
             }
         }

@@ -92,6 +92,8 @@ class CadDocument(
     var psOwner: String? = null
     /** While true, new objects are created on the active layout (paper space) instead of the model. */
     var paperTarget = false
+    /** XCLIP outlines in block coordinates, keyed by the block reference's extension dictionary handle. */
+    val clips = HashMap<String, DoubleArray>()
     /** Layer new objects go on (Make Layer Current). */
     var currentLayer = "0"
     /** Line type name (upper case) -> dash pattern (positive dash, negative gap, 0 dot). */

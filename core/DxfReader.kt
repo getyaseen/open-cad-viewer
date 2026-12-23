@@ -85,6 +85,8 @@ object DxfReader {
         val layerHandles = HashMap<String, String>()
         class LayoutRec(val name: String, val order: Int, val br: String, val limits: DoubleArray?)
         val layoutRecs = ArrayList<LayoutRec>()
+        val dicts = HashMap<String, HashMap<String, String>>()
+        val filters = HashMap<String, Sub>()
 
         val n = pairs.size
         var i = 0
@@ -205,6 +207,24 @@ object DxfReader {
                                 val name = ls.s(1)?.trim()?.ifEmpty { null } ?: "Layout"
                                 val lim = if (k >= 0) doubleArrayOf(ls.d(10), ls.d(20), ls.d(11), ls.d(21)) else null
                                 if (br != null && !name.equals("Model", true)) layoutRecs.add(LayoutRec(name, ls.i(71), br, lim))
+                            } else if (q.code == 0 && (q.value.trim() == "DICTIONARY" || q.value.trim() == "SPATIAL_FILTER")) {
+                                val st = i
+                                i++
+                                while (i < n && pairs[i].code != 0) i++
+                                val o = pairs.subList(st, i)
+                                val h = o.firstOrNull { it.code == 5 }?.value?.trim()
+                                if (h != null) {
+                                    if (q.value.trim() == "SPATIAL_FILTER") filters[h] = Sub("SPATIAL_FILTER", o)
+                                    else {
+                                        val m = HashMap<String, String>()
+                                        var key: String? = null
+                                        for (x in o) when (x.code) {
+                                            3 -> key = x.value.trim()
+                                            350, 360 -> if (key != null) { m[key!!] = x.value.trim(); key = null }
+                                        }
+                                        dicts[h] = m
+                                    }
+                                }
                             } else i++
                         }
                     }
@@ -244,6 +264,11 @@ object DxfReader {
         doc.styleWidth.putAll(styleWidth)
         doc.layerHandles.putAll(layerHandles)
         val paperEnts = entities.filter { it.paper }
+        // XCLIP: a block reference's extension dictionary -> ACAD_FILTER -> SPATIAL -> SPATIAL_FILTER.
+        for ((xd, m) in dicts) {
+            val f = m["ACAD_FILTER"]?.let { dicts[it] }?.get("SPATIAL")?.let { filters[it] } ?: continue
+            clipPolygon(f)?.let { doc.clips[xd] = it }
+        }
         for (r in layoutRecs.sortedBy { it.order }) {
             val bn = brNames[r.br] ?: continue
             val ents = if (bn.equals("*Paper_Space", true)) paperEnts else blocks[bn]?.entities ?: emptyList()
@@ -334,4 +359,38 @@ object DxfReader {
         return Pair(list, i)
     }
 
+
+    /**
+     * Clip outline of an XCLIP (SPATIAL_FILTER), in block-definition coordinates: x0,y0,x1,y1,...
+     * The stored points are mapped through the filter's "inverse insert" matrix (the first of the two
+     * 3x4 matrices at the end). Two points mean a rectangle. Null when clipping is switched off.
+     */
+    private fun clipPolygon(f: Sub): DoubleArray? {
+        if (f.i(71, 1) == 0) return null
+        val px = ArrayList<Double>(); val py = ArrayList<Double>()
+        val m40 = ArrayList<Double>()
+        var afterNormal = false
+        for (q in f.p) when (q.code) {
+            10 -> if (!afterNormal) px.add(q.value.trim().toDoubleOrNull() ?: 0.0)
+            20 -> if (!afterNormal) py.add(q.value.trim().toDoubleOrNull() ?: 0.0)
+            210 -> afterNormal = true
+            40 -> m40.add(q.value.trim().toDoubleOrNull() ?: 0.0)
+        }
+        val n = minOf(px.size, py.size)
+        if (n < 2) return null
+        var xs = px.subList(0, n).toMutableList(); var ys = py.subList(0, n).toMutableList()
+        if (n == 2) {
+            val x0 = minOf(xs[0], xs[1]); val x1 = maxOf(xs[0], xs[1])
+            val y0 = minOf(ys[0], ys[1]); val y1 = maxOf(ys[0], ys[1])
+            xs = mutableListOf(x0, x1, x1, x0); ys = mutableListOf(y0, y0, y1, y1)
+        }
+        val inv = if (m40.size >= 24) m40.subList(m40.size - 24, m40.size - 12) else null
+        val out = DoubleArray(xs.size * 2)
+        for (k in xs.indices) {
+            val x = xs[k]; val y = ys[k]
+            out[2 * k] = if (inv != null) inv[0] * x + inv[1] * y + inv[3] else x
+            out[2 * k + 1] = if (inv != null) inv[4] * x + inv[5] * y + inv[7] else y
+        }
+        return out
+    }
 }
