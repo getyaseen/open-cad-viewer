@@ -19,6 +19,7 @@ object DxfReader {
     fun readText(decoded: String, utf8: Boolean): CadDocument {
         val text = if (decoded.startsWith("\uFEFF")) decoded.substring(1) else decoded
         val pairs = ArrayList<DxfPair>(text.length / 10)
+        val pool = PairPool()
         var pos = 0
         var lineNo = 0
         val len = text.length
@@ -36,10 +37,25 @@ object DxfReader {
         var badLines = 0
         var firstBad = ""
         while (true) {
-            val c = nextLine() ?: break
-            val ct = c.trim()
-            if (ct.isEmpty()) continue
-            val code = ct.toIntOrNull()
+            // group code line, read in place (no string made for it)
+            if (pos >= len) break
+            var e0 = text.indexOf('\n', pos)
+            if (e0 < 0) e0 = len
+            var a0 = pos; var b0 = e0
+            while (a0 < b0 && text[a0] <= ' ') a0++
+            while (b0 > a0 && text[b0 - 1] <= ' ') b0--
+            var code: Int? = null
+            if (a0 < b0 && b0 - a0 <= 6) {
+                var k = a0; var neg = false
+                if (text[k] == '-') { neg = true; k++ }
+                var v = 0; var ok = k < b0
+                while (k < b0) { val dg = text[k] - '0'; if (dg < 0 || dg > 9) { ok = false; break }; v = v * 10 + dg; k++ }
+                if (ok) code = if (neg) -v else v
+            }
+            if (code != null) { pos = e0 + 1; lineNo++ }
+            if (code == null && a0 >= b0) { pos = e0 + 1; lineNo++; continue }
+            val c = if (code == null) nextLine() ?: break else ""
+            val ct = if (code == null) c.trim() else ""
             if (code == null) {
                 // Usually a text value that contains a line break: join it back onto the previous value.
                 if (pairs.isEmpty()) {
@@ -54,9 +70,16 @@ object DxfReader {
                 pairs.add(DxfPair(last.code, last.value + "\n" + c))
                 continue
             }
-            val v = nextLine() ?: break
-            pairs.add(DxfPair(code, v))
-            if (code == 0 && v.trim() == "EOF") break
+            // value line: equal (code, value) pairs are shared (most values repeat), which saves a lot of memory
+            if (pos >= len) break
+            var e1 = text.indexOf('\n', pos)
+            if (e1 < 0) e1 = len
+            var end1 = e1
+            if (end1 > pos && text[end1 - 1] == '\r') end1--
+            val pr = pool.get(code, text, pos, end1)
+            pos = e1 + 1; lineNo++
+            pairs.add(pr)
+            if (code == 0 && pr.value.trim() == "EOF") break
         }
         if (pairs.none { it.code == 0 && it.value.trim() == "SECTION" }) {
             throw DxfException("No drawing data found in this file" + (if (firstBad.isNotEmpty()) " (first problem at $firstBad)." else "."))
@@ -110,7 +133,7 @@ object DxfReader {
                                     "\$EXTMIN" -> extMin = readPt(pairs, i + 1)
                                     "\$EXTMAX" -> extMax = readPt(pairs, i + 1)
                                     "\$TILEMODE" -> tilemode = pairs[i + 1].value.trim().toIntOrNull() ?: 1
-                                    "\$LTSCALE" -> ltscale = pairs[i + 1].value.trim().toDoubleOrNull()?.takeIf { it > 0 } ?: 1.0
+                                    "\$LTSCALE" -> ltscale = FastNum.parse(pairs[i + 1].value)?.takeIf { it > 0 } ?: 1.0
                                 }
                             }
                             i++
@@ -153,7 +176,7 @@ object DxfReader {
                                         val nm = sub.s(2)?.trim()?.uppercase()
                                         if (nm != null) {
                                             val dl = ArrayList<Double>()
-                                            for (q in entry) if (q.code == 49) dl.add(q.value.trim().toDoubleOrNull() ?: 0.0)
+                                            for (q in entry) if (q.code == 49) dl.add(FastNum.parse(q.value) ?: 0.0)
                                             if (dl.isNotEmpty() && dl.any { it != 0.0 }) ltypes[nm] = dl.toDoubleArray()
                                         }
                                     } else if (tname == "STYLE" && etype == "STYLE") {
@@ -314,8 +337,8 @@ object DxfReader {
         var k = from
         while (k < pairs.size && k < from + 4) {
             val q = pairs[k]
-            if (q.code == 10) x = q.value.trim().toDoubleOrNull()
-            if (q.code == 20) y = q.value.trim().toDoubleOrNull()
+            if (q.code == 10) x = FastNum.parse(q.value)
+            if (q.code == 20) y = FastNum.parse(q.value)
             if (q.code == 9 || q.code == 0) break
             k++
         }
@@ -371,10 +394,10 @@ object DxfReader {
         val m40 = ArrayList<Double>()
         var afterNormal = false
         for (q in f.p) when (q.code) {
-            10 -> if (!afterNormal) px.add(q.value.trim().toDoubleOrNull() ?: 0.0)
-            20 -> if (!afterNormal) py.add(q.value.trim().toDoubleOrNull() ?: 0.0)
+            10 -> if (!afterNormal) px.add(FastNum.parse(q.value) ?: 0.0)
+            20 -> if (!afterNormal) py.add(FastNum.parse(q.value) ?: 0.0)
             210 -> afterNormal = true
-            40 -> m40.add(q.value.trim().toDoubleOrNull() ?: 0.0)
+            40 -> m40.add(FastNum.parse(q.value) ?: 0.0)
         }
         val n = minOf(px.size, py.size)
         if (n < 2) return null
@@ -392,5 +415,50 @@ object DxfReader {
             out[2 * k + 1] = if (inv != null) inv[4] * x + inv[5] * y + inv[7] else y
         }
         return out
+    }
+
+    /** Shares equal short (code, value) pairs while reading, without making a string for repeats. */
+    private class PairPool {
+        private var keys = arrayOfNulls<DxfPair>(1 shl 16)
+        private var count = 0
+
+        fun get(code: Int, t: String, a: Int, b: Int): DxfPair {
+            val n = b - a
+            if (n > 24) return DxfPair(code, t.substring(a, b))
+            var h = code * 31 + n
+            for (k in a until b) h = h * 31 + t[k].code
+            h = h xor (h ushr 16)
+            var mask = keys.size - 1
+            var i = h and mask
+            while (true) {
+                val e = keys[i] ?: break
+                if (e.code == code && e.value.length == n && same(t, a, e.value, n)) return e
+                i = (i + 1) and mask
+            }
+            val pr = DxfPair(code, t.substring(a, b))
+            keys[i] = pr
+            if (++count * 2 > keys.size) grow()
+            return pr
+        }
+
+        private fun same(t: String, a: Int, v: String, n: Int): Boolean {
+            for (k in 0 until n) if (t[a + k] != v[k]) return false
+            return true
+        }
+
+        private fun grow() {
+            val old = keys
+            keys = arrayOfNulls(old.size * 2)
+            val mask = keys.size - 1
+            for (e in old) {
+                if (e == null) continue
+                var h = e.code * 31 + e.value.length
+                for (ch in e.value) h = h * 31 + ch.code
+                h = h xor (h ushr 16)
+                var i = h and mask
+                while (keys[i] != null) i = (i + 1) and mask
+                keys[i] = e
+            }
+        }
     }
 }

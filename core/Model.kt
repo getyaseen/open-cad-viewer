@@ -35,10 +35,11 @@ class Layout(val name: String, val order: Int, var entities: List<Entity>, val l
 class Sub(val type: String, val p: List<DxfPair>) {
     fun has(code: Int): Boolean { for (x in p) if (x.code == code) return true; return false }
     fun s(code: Int): String? { for (x in p) if (x.code == code) return x.value; return null }
-    fun d(code: Int, def: Double = 0.0): Double = s(code)?.trim()?.toDoubleOrNull() ?: def
+    fun d(code: Int, def: Double = 0.0): Double { val v = s(code) ?: return def; return FastNum.parse(v) ?: def }
     fun i(code: Int, def: Int = 0): Int {
-        val v = s(code)?.trim() ?: return def
-        return v.toIntOrNull() ?: v.toDoubleOrNull()?.toInt() ?: def
+        val v = s(code) ?: return def
+        FastNum.parseInt(v)?.let { return it }
+        return FastNum.parse(v)?.toInt() ?: def
     }
 }
 
@@ -210,7 +211,10 @@ class FloatList(cap: Int = 64) {
     fun add(v: Float) { if (n == a.size) a = a.copyOf(n * 2); a[n++] = v }
     fun add2(x: Float, y: Float) { add(x); add(y) }
     fun addAll(v: FloatArray) { for (x in v) add(x) }
-    fun toArray(): FloatArray = a.copyOf(n)
+    /** The values; shares the store when it is exactly full (no copy), which later adds never change. */
+    fun toArray(): FloatArray = if (n == a.size) a else a.copyOf(n)
+    /** Drops spare room once the list is complete. */
+    fun trim() { if (a.size != n) a = a.copyOf(n) }
 }
 
 class DList(cap: Int = 16) {
@@ -281,4 +285,65 @@ class TextPrim(
     val fitW: Float = 0f
 ) : Prim(layer, color) {
     val maxChars: Int = lines.maxOfOrNull { it.length } ?: 0
+}
+
+
+/** Quick number reading for DXF values (the standard one is slow on big files). Falls back to it for odd forms. */
+object FastNum {
+    private val P10 = DoubleArray(23).also { var v = 1.0; for (i in 0..22) { it[i] = v; v *= 10.0 } }
+
+    fun parseInt(s: String): Int? {
+        var i = 0; val n = s.length
+        while (i < n && s[i] <= ' ') i++
+        var e = n
+        while (e > i && s[e - 1] <= ' ') e--
+        if (i >= e) return null
+        var neg = false
+        if (s[i] == '-' || s[i] == '+') { neg = s[i] == '-'; i++ }
+        if (i >= e || e - i > 9) return null
+        var v = 0
+        while (i < e) { val c = s[i] - '0'; if (c < 0 || c > 9) return null; v = v * 10 + c; i++ }
+        return if (neg) -v else v
+    }
+
+    fun parse(s: String): Double? {
+        var i = 0; val n = s.length
+        while (i < n && s[i] <= ' ') i++
+        var e = n
+        while (e > i && s[e - 1] <= ' ') e--
+        if (i >= e) return null
+        val st = i
+        var neg = false
+        if (s[i] == '-' || s[i] == '+') { neg = s[i] == '-'; i++ }
+        var mant = 0L; var digits = 0; var scale = 0; var any = false
+        while (i < e && s[i] in '0'..'9') {
+            if (digits < 18) { mant = mant * 10 + (s[i] - '0'); if (mant != 0L) digits++ } else scale++
+            i++; any = true
+        }
+        if (i < e && s[i] == '.') {
+            i++
+            while (i < e && s[i] in '0'..'9') {
+                if (digits < 18) { mant = mant * 10 + (s[i] - '0'); if (mant != 0L) digits++; scale-- }
+                i++; any = true
+            }
+        }
+        if (!any) return s.substring(st, e).toDoubleOrNull()
+        if (i < e && (s[i] == 'e' || s[i] == 'E')) {
+            i++
+            var en = false
+            if (i < e && (s[i] == '-' || s[i] == '+')) { en = s[i] == '-'; i++ }
+            var ev = 0; var ed = false
+            while (i < e && s[i] in '0'..'9') { if (ev < 10000) ev = ev * 10 + (s[i] - '0'); i++; ed = true }
+            if (!ed) return s.substring(st, e).toDoubleOrNull()
+            scale += if (en) -ev else ev
+        }
+        if (i != e) return s.substring(st, e).toDoubleOrNull()
+        // exact when the digits fit in 2^53 and the power of ten is exact
+        if (mant < (1L shl 53) && scale >= -22 && scale <= 22) {
+            val m = mant.toDouble()
+            val v = if (scale >= 0) m * P10[scale] else m / P10[-scale]
+            return if (neg) -v else v
+        }
+        return s.substring(st, e).toDoubleOrNull()
+    }
 }

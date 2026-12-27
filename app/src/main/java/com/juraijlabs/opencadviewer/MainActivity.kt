@@ -82,6 +82,27 @@ class MainActivity : AppCompatActivity() {
                 text = cad.core.panelTitle(); setTextColor(0xFFFFFFFF.toInt()); textSize = 15f
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
             })
+            val prefs = getPreferences(MODE_PRIVATE)
+            val byValue = prefs.getBoolean("sizeByValue", false)
+            val modeRow = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.HORIZONTAL; setPadding(0, (6 * dpx).toInt(), 0, 0) }
+            fun modeBtn(label: String, on: Boolean) = com.google.android.material.button.MaterialButton(this,
+                null, if (on) com.google.android.material.R.attr.materialButtonStyle else com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = label; isAllCaps = false; textSize = 12f; minWidth = 0; minimumWidth = 0
+                setPadding((6 * dpx).toInt(), 0, (6 * dpx).toInt(), 0)
+            }
+            val hand = modeBtn("By hand", !byValue)
+            val value = modeBtn("By value", byValue)
+            hand.setOnClickListener { prefs.edit().putBoolean("sizeByValue", false).apply(); cad.core.clearPendingSize(); buildPanel() }
+            value.setOnClickListener { prefs.edit().putBoolean("sizeByValue", true).apply(); buildPanel() }
+            modeRow.addView(hand, android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = (4 * dpx).toInt() })
+            modeRow.addView(value, android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            panel.addView(modeRow)
+            if (!byValue) {
+                panel.addView(android.widget.TextView(this).apply {
+                    text = "Tap the first point, then the second point"; setTextColor(0xFF8A8D94.toInt()); textSize = 11f
+                })
+                return
+            }
             for (label in cad.core.panelLabels()) {
                 panel.addView(android.widget.TextView(this).apply {
                     text = label; setTextColor(0xFFB0B3BA.toInt()); textSize = 12f; setPadding(0, (8 * dpx).toInt(), 0, 0)
@@ -107,7 +128,7 @@ class MainActivity : AppCompatActivity() {
                 android.widget.LinearLayout.LayoutParams.MATCH_PARENT, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT)
                 .apply { topMargin = (8 * dpx).toInt() })
             panel.addView(android.widget.TextView(this).apply {
-                text = "Or tap two points to draw by hand"; setTextColor(0xFF8A8D94.toInt()); textSize = 11f
+                text = "Type the size, tap OK, then tap the start point"; setTextColor(0xFF8A8D94.toInt()); textSize = 11f
             })
         }
         cad.onStatus = {

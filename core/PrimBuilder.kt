@@ -34,7 +34,7 @@ class PrimBuilder(private val doc: CadDocument) {
     }
 
     private fun rad(deg: Double) = deg * PI / 180.0
-    private fun num(q: DxfPair) = q.value.trim().toDoubleOrNull() ?: 0.0
+    private fun num(q: DxfPair) = FastNum.parse(q.value) ?: 0.0
 
     private fun layerOf(s: Sub, inh: Layer?): Layer {
         val name = s.s(8)?.trim() ?: "0"

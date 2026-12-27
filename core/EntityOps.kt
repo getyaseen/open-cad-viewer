@@ -32,7 +32,7 @@ object EntityOps {
             for (q in sub.p) {
                 val c = q.code
                 if ((c in 10..18 || c in 20..28) && !isVector(sub.type, c)) {
-                    val v = q.value.trim().toDoubleOrNull()
+                    val v = FastNum.parse(q.value)
                     if (v != null) {
                         val d = if (c >= 20) dy else if (ocs && flip) -dx else dx
                         out.add(DxfPair(c, fmt(v + d)))
@@ -66,8 +66,8 @@ object EntityOps {
                 if (t == "HATCH" && c == 72) edge = q.value.trim().toIntOrNull() ?: 0
                 // x/y pairs (codes 10..18 followed by 20..28)
                 if (c in 10..18 && i + 1 < p.size && p[i + 1].code == c + 10) {
-                    val x0 = q.value.trim().toDoubleOrNull()
-                    val y0 = p[i + 1].value.trim().toDoubleOrNull()
+                    val x0 = FastNum.parse(q.value)
+                    val y0 = FastNum.parse(p[i + 1].value)
                     if (x0 != null && y0 != null) {
                         val vector = isVector(t, c) || (t == "HATCH" && c == 11 && edge == 3) ||
                             ((t == "WIPEOUT" || t == "IMAGE") && (c == 11 || c == 12))
@@ -88,8 +88,8 @@ object EntityOps {
                 }
                 // hatch pattern lines: base point (43,44) and offset vector (45,46)
                 if (t == "HATCH" && (c == 43 || c == 45) && i + 1 < p.size && p[i + 1].code == c + 1) {
-                    val x0 = q.value.trim().toDoubleOrNull()
-                    val y0 = p[i + 1].value.trim().toDoubleOrNull()
+                    val x0 = FastNum.parse(q.value)
+                    val y0 = FastNum.parse(p[i + 1].value)
                     if (x0 != null && y0 != null) {
                         val x = if (flip) -x0 else x0
                         var rx: Double; val ry: Double
@@ -101,7 +101,7 @@ object EntityOps {
                         continue
                     }
                 }
-                val v = q.value.trim().toDoubleOrNull()
+                val v = FastNum.parse(q.value)
                 if (v != null) {
                     val dAng = if (flip) -angDeg else angDeg
                     val isAngle = when (t) {

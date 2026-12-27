@@ -91,6 +91,27 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
             t.font = .boldSystemFont(ofSize: 15)
             t.textColor = .white
             sizePanel.addArrangedSubview(t)
+            let byValue = UserDefaults.standard.bool(forKey: "sizeByValue")
+            let mode = UISegmentedControl(items: ["By hand", "By value"])
+            mode.selectedSegmentIndex = byValue ? 1 : 0
+            mode.addAction(UIAction { [weak self] a in
+                guard let self = self, let sc = a.sender as? UISegmentedControl else { return }
+                UserDefaults.standard.set(sc.selectedSegmentIndex == 1, forKey: "sizeByValue")
+                if sc.selectedSegmentIndex == 0 { self.core.clearPendingSize() }
+                self.sizePanelTool = -1
+                self.updateSizePanel()
+            }, for: .valueChanged)
+            sizePanel.addArrangedSubview(mode)
+            if !byValue {
+                let h = UILabel()
+                h.text = "Tap the first point, then the second point"
+                h.font = .systemFont(ofSize: 11)
+                h.textColor = UIColor(white: 0.55, alpha: 1)
+                h.numberOfLines = 0
+                sizePanel.addArrangedSubview(h)
+                sizePanel.isHidden = false
+                return
+            }
             for label in labels {
                 let l = UILabel()
                 l.text = label
@@ -114,7 +135,7 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
             ok.addAction(UIAction { [weak self] _ in self?.applySizePanel() }, for: .touchUpInside)
             sizePanel.addArrangedSubview(ok)
             let hint = UILabel()
-            hint.text = "Or tap two points to draw by hand"
+            hint.text = "Type the size, tap OK, then tap the start point"
             hint.font = .systemFont(ofSize: 11)
             hint.textColor = UIColor(white: 0.55, alpha: 1)
             hint.numberOfLines = 0

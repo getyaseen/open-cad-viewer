@@ -5,6 +5,7 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.ln
 import kotlin.math.min
 import kotlin.math.sin
 
@@ -102,6 +103,21 @@ class Batch {
     var minY = Float.MAX_VALUE; internal set
     var maxX = -Float.MAX_VALUE; internal set
     var maxY = -Float.MAX_VALUE; internal set
+    /** For a part: bounds of what it holds and the size of its biggest object (to skip it when off screen or sub-pixel). */
+    internal var bx0 = -Float.MAX_VALUE; internal var by0 = -Float.MAX_VALUE
+    internal var bx1 = Float.MAX_VALUE; internal var by1 = Float.MAX_VALUE
+    internal var feat = Float.MAX_VALUE
+    /** Extents used to fit the view: the main drawing, without far-away stray objects. */
+    internal var fitBox: FloatArray? = null
+
+    /** False when this part is entirely off screen, or every object in it would be smaller than a pixel. */
+    internal fun visibleAt(s: Float, tx: Float, ty: Float, w: Int, h: Int): Boolean {
+        if (feat * s < 0.6f) return false
+        if (bx0 == -Float.MAX_VALUE) return true
+        val x0 = bx0 * s + tx; val x1 = bx1 * s + tx
+        val y0 = -by1 * s + ty; val y1 = -by0 * s + ty
+        return !(x1 < -2f || x0 > w + 2f || y1 < -2f || y0 > h + 2f)
+    }
 
     internal fun ext(x: Float, y: Float) {
         if (x < minX) minX = x
@@ -285,55 +301,117 @@ class CadCore(private val dp: Float) {
             .filter { !d.hidden(it) && d.layer(it.layerName).visible && it.layerName !in skip }
             .flatMap { d.primsOf(it).asSequence() }
 
+    /**
+     * Groups the drawing into parts for fast drawing: by draw run (a wipeout after other objects starts a new run so
+     * it covers them), by tile of a 16 x 16 grid, and by object size (steps of 4x). Parts off screen, or whose
+     * objects are all under a pixel at the current zoom, are skipped, so big drawings stay smooth.
+     */
     private fun makeBatch(prims: Sequence<Prim>, skip: Set<String>): Batch {
         val b = Batch()
-        var cur = Batch()
-        b.parts.add(cur)
-        for (p in prims) {
-            if (!p.layer.visible || p.layer.name in skip) continue
+        val list = ArrayList<Prim>()
+        for (p in prims) if (p.layer.visible && p.layer.name !in skip) list.add(p)
+        val n = list.size
+        // per object bounds
+        val bb = FloatArray(n * 4)
+        for (i in 0 until n) {
+            var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
+            fun e(x: Float, y: Float) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y }
+            when (val p = list[i]) {
+                is LinePrim -> { val a = p.pts; var k = 0; while (k + 1 < a.size) { e(a[k], a[k + 1]); k += 2 } }
+                is SegPrim -> { val a = p.segs; var k = 0; while (k + 1 < a.size) { e(a[k], a[k + 1]); k += 2 } }
+                is FillPrim -> for (poly in p.polys) { var k = 0; while (k + 1 < poly.size) { e(poly[k], poly[k + 1]); k += 2 } }
+                is TextPrim -> {
+                    val r = p.h * (1 + p.maxChars * abs(p.wf)) * (1 + p.lines.size * p.step)
+                    e(p.x - r, p.y - r); e(p.x + r, p.y + r)
+                }
+            }
+            if (x0 > x1) { x0 = 0f; x1 = 0f; y0 = 0f; y1 = 0f }
+            bb[4 * i] = x0; bb[4 * i + 1] = y0; bb[4 * i + 2] = x1; bb[4 * i + 3] = y1
+            if (list[i] !is TextPrim) { b.ext(x0, y0); b.ext(x1, y1) } else { val t = list[i] as TextPrim; b.ext(t.x, t.y) }
+        }
+        // the main drawing (for the grid and for fitting the view): objects near the bulk, not far-away strays
+        val fit = robustBox(bb, n, list)
+        b.fitBox = fit
+        val gx0 = fit?.get(0) ?: b.minX; val gy0 = fit?.get(1) ?: b.minY
+        val gw = ((fit?.get(2) ?: b.maxX) - gx0).coerceAtLeast(1e-6f) / 16f
+        val gh = ((fit?.get(3) ?: b.maxY) - gy0).coerceAtLeast(1e-6f) / 16f
+        var run = HashMap<Int, Batch>()
+        var runHasLines = false
+        fun partFor(i: Int): Batch {
+            val x0 = bb[4 * i]; val y0 = bb[4 * i + 1]; val x1 = bb[4 * i + 2]; val y1 = bb[4 * i + 3]
+            val size = maxOf(x1 - x0, y1 - y0, 1e-9f)
+            val cls = (ln(size.toDouble()) / ln(4.0)).toInt().coerceIn(-60, 60)
+            val tx = (((x0 + x1) / 2 - gx0) / gw).toInt().coerceIn(0, 15)
+            val ty = (((y0 + y1) / 2 - gy0) / gh).toInt().coerceIn(0, 15)
+            val key = ((cls + 64) shl 8) or (ty shl 4) or tx
+            val part = run.getOrPut(key) {
+                Batch().also { it.bx0 = Float.MAX_VALUE; it.by0 = Float.MAX_VALUE; it.bx1 = -Float.MAX_VALUE; it.by1 = -Float.MAX_VALUE; it.feat = 0f; b.parts.add(it) }
+            }
+            if (x0 < part.bx0) part.bx0 = x0; if (y0 < part.by0) part.by0 = y0
+            if (x1 > part.bx1) part.bx1 = x1; if (y1 > part.by1) part.by1 = y1
+            val f = if (list[i] is TextPrim) (list[i] as TextPrim).h * 0.4f else size
+            if (f > part.feat) part.feat = f
+            return part
+        }
+        for (i in 0 until n) {
+            val p = list[i]
             when (p) {
                 is LinePrim -> {
-                    val fl = cur.segMap.getOrPut(p.color) { FloatList(4096) }
+                    val fl = partFor(i).segMap.getOrPut(p.color) { FloatList(256) }
                     val a = p.pts
                     var k = 0
-                    while (k + 3 < a.size) {
-                        fl.add(a[k]); fl.add(a[k + 1]); fl.add(a[k + 2]); fl.add(a[k + 3])
-                        b.ext(a[k], a[k + 1])
-                        k += 2
-                    }
-                    if (a.size >= 2) b.ext(a[a.size - 2], a[a.size - 1])
-                    b.snaps.addAll(p.snaps)
+                    while (k + 3 < a.size) { fl.add(a[k]); fl.add(a[k + 1]); fl.add(a[k + 2]); fl.add(a[k + 3]); k += 2 }
+                    b.snaps.addAll(p.snaps); runHasLines = true
                 }
                 is SegPrim -> {
-                    val fl = cur.segMap.getOrPut(p.color) { FloatList(4096) }
+                    val fl = partFor(i).segMap.getOrPut(p.color) { FloatList(256) }
                     val a = p.segs
                     var k = 0
-                    while (k + 3 < a.size) {
-                        fl.add(a[k]); fl.add(a[k + 1]); fl.add(a[k + 2]); fl.add(a[k + 3])
-                        b.ext(a[k], a[k + 1]); b.ext(a[k + 2], a[k + 3])
-                        k += 4
-                    }
-                    b.snaps.addAll(p.snaps)
+                    while (k + 3 < a.size) { fl.add(a[k]); fl.add(a[k + 1]); fl.add(a[k + 2]); fl.add(a[k + 3]); k += 4 }
+                    b.snaps.addAll(p.snaps); runHasLines = true
                 }
                 is FillPrim -> {
-                    // A wipeout after lines or text must cover them: start a new part drawn on top.
-                    if (p.color == Aci.BG && (cur.segMap.isNotEmpty() || cur.texts.isNotEmpty())) {
-                        cur = Batch(); b.parts.add(cur)
-                    }
-                    for (poly in p.polys) {
-                        var k = 0
-                        while (k + 1 < poly.size) { b.ext(poly[k], poly[k + 1]); k += 2 }
-                    }
-                    cur.fills.add(FillItem(p.color, p.polys))
+                    // A wipeout after lines or text must cover them: start a new run drawn on top.
+                    if (p.color == Aci.BG && runHasLines) { run = HashMap(); runHasLines = false }
+                    partFor(i).fills.add(FillItem(p.color, p.polys))
                 }
                 is TextPrim -> {
                     // no snap points on text: measuring must land on geometry, not on labels
-                    cur.texts.add(p)
-                    b.ext(p.x, p.y)
+                    partFor(i).texts.add(p); runHasLines = true
                 }
             }
         }
+        if (b.parts.isEmpty()) b.parts.add(Batch())
+        for (part in b.parts) for (fl in part.segMap.values) fl.trim()
+        b.snaps.trim()
         return b
+    }
+
+    /**
+     * Box around the bulk of the drawing: the middle 99% of objects (by centre), widened, then grown to every object
+     * that touches it. Far-away strays (a stray point kilometres off) are left out, so the view fits what matters.
+     */
+    private fun robustBox(bb: FloatArray, n: Int, list: List<Prim>): FloatArray? {
+        if (n == 0) return null
+        // centres of up to 20 000 objects spread through the list (enough for the percentiles, and quick)
+        val stp = maxOf(1, n / 20000)
+        val m0 = (n + stp - 1) / stp
+        val sx = FloatArray(m0); val sy = FloatArray(m0)
+        var q = 0; var i0 = 0
+        while (i0 < n && q < m0) { sx[q] = (bb[4 * i0] + bb[4 * i0 + 2]) / 2; sy[q] = (bb[4 * i0 + 1] + bb[4 * i0 + 3]) / 2; q++; i0 += stp }
+        sx.sort(0, q); sy.sort(0, q)
+        val lo = (q * 0.005).toInt(); val hi = (q - 1 - lo).coerceAtLeast(lo)
+        val w = (sx[hi] - sx[lo]).coerceAtLeast(1e-6f); val h = (sy[hi] - sy[lo]).coerceAtLeast(1e-6f)
+        val m = maxOf(w, h) * 0.6f
+        val ax0 = sx[lo] - m; val ax1 = sx[hi] + m; val ay0 = sy[lo] - m; val ay1 = sy[hi] + m
+        var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
+        for (i in 0 until n) {
+            if (bb[4 * i + 2] < ax0 || bb[4 * i] > ax1 || bb[4 * i + 3] < ay0 || bb[4 * i + 1] > ay1) continue
+            val t = list[i] as? TextPrim
+            if (t != null) { x0 = minOf(x0, t.x); x1 = maxOf(x1, t.x); y0 = minOf(y0, t.y); y1 = maxOf(y1, t.y); continue }
+            x0 = minOf(x0, bb[4 * i]); y0 = minOf(y0, bb[4 * i + 1]); x1 = maxOf(x1, bb[4 * i + 2]); y1 = maxOf(y1, bb[4 * i + 3])
+        }
+        return if (x0 <= x1) floatArrayOf(x0, y0, x1, y1) else null
     }
 
     /** Re-collects everything visible (after layer changes or edits). */
@@ -403,11 +481,14 @@ class CadCore(private val dp: Float) {
         val b = batch ?: return
         if (width == 0 || height == 0) { needFit = true; return }
         if (b.minX > b.maxX) { scale = 1f; tx = width / 2f; ty = height / 2f; redraw(); return }
-        val w = (b.maxX - b.minX).coerceAtLeast(1e-6f)
-        val h = (b.maxY - b.minY).coerceAtLeast(1e-6f)
+        val fb = if (layoutCur == null) b.fitBox else null
+        val fx0 = fb?.get(0) ?: b.minX; val fy0 = fb?.get(1) ?: b.minY
+        val fx1 = fb?.get(2) ?: b.maxX; val fy1 = fb?.get(3) ?: b.maxY
+        val w = (fx1 - fx0).coerceAtLeast(1e-6f)
+        val h = (fy1 - fy0).coerceAtLeast(1e-6f)
         scale = min(width / w, height / h) * 0.92f
-        val cx = (b.minX + b.maxX) / 2
-        val cy = (b.minY + b.maxY) / 2
+        val cx = (fx0 + fx1) / 2
+        val cy = (fy0 + fy1) / 2
         tx = width / 2f - cx * scale
         ty = height / 2f + cy * scale
         redraw()
@@ -469,7 +550,7 @@ class CadCore(private val dp: Float) {
      */
     fun renderAppended(p: Painter, fromPart: Int, s: Float, tx: Float, ty: Float, dark: Boolean, w: Int, h: Int) {
         val b = batch ?: return
-        for (i in fromPart until b.parts.size) p.drawBatch(b.parts[i], s, tx, ty, dark, w, h)
+        for (i in fromPart until b.parts.size) if (b.parts[i].visibleAt(s, tx, ty, w, h)) p.drawBatch(b.parts[i], s, tx, ty, dark, w, h)
     }
 
     fun renderView(p: Painter, s: Float, tx: Float, ty: Float, dark: Boolean, w: Int, h: Int) {
@@ -477,7 +558,7 @@ class CadCore(private val dp: Float) {
         val l = layoutCur
         if (d == null || l == null) {
             p.clear(if (dark) 0xFF121212.toInt() else 0xFFFFFFFF.toInt())
-            modelBatch?.let { for (part in it.parts) p.drawBatch(part, s, tx, ty, dark, w, h) }
+            modelBatch?.let { for (part in it.parts) if (part.visibleAt(s, tx, ty, w, h)) p.drawBatch(part, s, tx, ty, dark, w, h) }
             return
         }
         val sheet = if (dark) 0xFF121212.toInt() else 0xFFFFFFFF.toInt()
@@ -498,10 +579,11 @@ class CadCore(private val dp: Float) {
             p.pushClip(x0, y0, x1, y1)
             val px = vp.cx - vp.k * (vp.mx - d.originX)
             val py = vp.cy - vp.k * (vp.my - d.originY)
-            for (part in b.parts) p.drawBatch(part, (vp.k * s).toFloat(), (px * s + tx).toFloat(), (ty - py * s).toFloat(), dark, w, h)
+            val vs = (vp.k * s).toFloat(); val vtx = (px * s + tx).toFloat(); val vty = (ty - py * s).toFloat()
+            for (part in b.parts) if (part.visibleAt(vs, vtx, vty, w, h)) p.drawBatch(part, vs, vtx, vty, dark, w, h)
             p.popClip()
         }
-        layoutBatch?.let { for (part in it.parts) p.drawBatch(part, s, tx, ty, dark, w, h) }
+        layoutBatch?.let { for (part in it.parts) if (part.visibleAt(s, tx, ty, w, h)) p.drawBatch(part, s, tx, ty, dark, w, h) }
     }
 
     private fun sx(x: Double) = (x * scale + tx).toFloat()
@@ -1543,6 +1625,11 @@ class CadCore(private val dp: Float) {
         CIRCLE -> listOf("Radius (e.g. 2.5m)")
         RECT -> listOf("Width (e.g. 5m)", "Height (e.g. 3m)")
         else -> emptyList()
+    }
+
+    /** Drops a size typed in the side panel that is waiting for its start point (back to drawing by hand). */
+    fun clearPendingSize() {
+        if (pendingSize != null) { pendingSize = null; hint() }
     }
 
     fun panelTitle(): String = when (tool) {
