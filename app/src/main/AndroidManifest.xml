@@ -35,6 +35,33 @@
                 <data android:mimeType="image/vnd.dxf" />
                 <data android:mimeType="image/x-dxf" />
                 <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+            <!-- Files whose type the sending app doesn't know (often DWG): still offer this app for .dwg / .dxf names -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.dwg" />
+                <data android:pathPattern=".*\\.DWG" />
+                <data android:pathPattern=".*\\.dxf" />
+                <data android:pathPattern=".*\\.DXF" />
+                <data android:pathPattern=".*\\..*\\.dwg" />
+                <data android:pathPattern=".*\\..*\\.dxf" />
+            </intent-filter>
+            <!-- Share a drawing (or a PDF) to this app from WhatsApp, Gmail, Files and others -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/*" />
+                <data android:mimeType="image/vnd.dwg" />
+                <data android:mimeType="image/x-dwg" />
+                <data android:mimeType="image/vnd.dxf" />
+                <data android:mimeType="image/x-dxf" />
             </intent-filter>
         </activity>
 

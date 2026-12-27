@@ -150,7 +150,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.recentClear).setOnClickListener { saveRecent(emptyList()); showRecent() }
         showRecent()
 
-        val openingFile = intent?.action == Intent.ACTION_VIEW
+        val openingFile = intent?.action == Intent.ACTION_VIEW || intent?.action == Intent.ACTION_SEND
         if (savedInstanceState == null && !openingFile) showWelcome()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -176,7 +176,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleIntent(i: Intent?) {
-        if (i?.action == Intent.ACTION_VIEW) i.data?.let { load(it) }
+        when (i?.action) {
+            Intent.ACTION_VIEW -> i.data?.let { load(it) }
+            Intent.ACTION_SEND -> {
+                @Suppress("DEPRECATION")
+                val u = (if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                         else i.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri) ?: i.data
+                u?.let { load(it) }
+            }
+        }
     }
 
     private fun pickFile() = openDoc.launch(arrayOf("*/*"))
