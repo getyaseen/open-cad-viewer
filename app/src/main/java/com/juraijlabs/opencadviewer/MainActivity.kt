@@ -152,10 +152,13 @@ class MainActivity : AppCompatActivity() {
                 text = "New drawing"; isAllCaps = false
                 setOnClickListener { newDrawing() }
             }
-            parent.addView(nb, parent.indexOfChild(ob) + 1)
+            parent.addView(nb, parent.indexOfChild(ob) + 1, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = (8 * resources.displayMetrics.density).toInt()
+            })
         }
         buildBars()
-        status.text = "Open a DWG or DXF drawing to start"
+        status.text = "Open a drawing, or start a new one"
         findViewById<View>(R.id.recentClear).setOnClickListener { saveRecent(emptyList()); showRecent() }
         showRecent()
 
@@ -304,6 +307,10 @@ class MainActivity : AppCompatActivity() {
 
     /** Highlights the category holding the active tool and rebuilds the open tool row. */
     private fun refreshBars() {
+        // the tool tabs only once a drawing is open (not on the start screen); the status line shows progress
+        findViewById<View>(R.id.catScroll).visibility = if (cad.doc != null && !fullScreen) View.VISIBLE else View.GONE
+        status.visibility = if (fullScreen) View.GONE else View.VISIBLE
+        if (cad.doc == null) { findViewById<View>(R.id.subScroll).visibility = View.GONE; return }
         val accent = 0xFF4FC3F7.toInt()
         val dim = 0xFFB0BEC5.toInt()
         for ((i, v) in catViews.withIndex()) {
@@ -342,8 +349,6 @@ class MainActivity : AppCompatActivity() {
         fullScreen = on
         val vis = if (on) View.GONE else View.VISIBLE
         toolbar.visibility = vis
-        status.visibility = vis
-        findViewById<View>(R.id.catScroll).visibility = vis
         refreshBars()
     }
 

@@ -369,6 +369,10 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
 
     /** Highlights the category holding the active tool and fills the tool row of the open category. */
     private func refreshBars() {
+        // the tool tabs only once a drawing is open (not on the start screen); the status line shows progress
+        statusLabel.isHidden = fullScreen
+        catBar.isHidden = core.doc == nil || fullScreen
+        if core.doc == nil { subScroll.isHidden = true; return }
         for (i, b) in catButtons.enumerated() {
             let active = i == openCat || (core.tool != 0 && cats[i].tools.contains { $0.id == core.tool })
             b.configuration?.baseForegroundColor = active ? accent : dim
@@ -393,8 +397,6 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
     private func setFullScreen(_ on: Bool) {
         fullScreen = on
         navigationController?.setNavigationBarHidden(on, animated: true)
-        statusLabel.isHidden = on
-        catBar.isHidden = on
         refreshBars()
     }
 
