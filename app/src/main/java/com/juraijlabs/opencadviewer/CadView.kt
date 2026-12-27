@@ -317,15 +317,17 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
             core.renderOverlays(AndroidPainter(canvas))
             return
         }
-        var f = front?.takeIf { matches(it, w, h) }
+        val f0 = front?.takeIf { matches(it, w, h) }
+        var f = f0
         // Something was just drawn and nothing else changed: paint only the new objects onto the picture, at once.
-        if (f != null && !interacting && f.version != core.version && f.scale == core.scale && f.tx == core.tx && f.ty == core.ty &&
-            f.cache == core.cacheVersion && f.parts in 1 until core.partCount && !rendering) {
+        if (f0 != null && !interacting && f0.version != core.version && f0.scale == core.scale && f0.tx == core.tx && f0.ty == core.ty &&
+            f0.cache == core.cacheVersion && f0.parts in 1 until core.partCount && !rendering) {
             synchronized(paintLock) {
-                core.renderAppended(AndroidPainter(Canvas(f.bmp)), f.parts, f.scale, f.tx + f.margin, f.ty + f.margin, core.dark, f.bmp.width, f.bmp.height)
+                core.renderAppended(AndroidPainter(Canvas(f0.bmp)), f0.parts, f0.scale, f0.tx + f0.margin, f0.ty + f0.margin, core.dark, f0.bmp.width, f0.bmp.height)
             }
-            f = Pic(f.bmp, f.scale, f.tx, f.ty, f.margin, core.version, f.dark, f.w, f.h, core.partCount, f.cache, f.layout)
-            front = f
+            val f1 = Pic(f0.bmp, f0.scale, f0.tx, f0.ty, f0.margin, core.version, f0.dark, f0.w, f0.h, core.partCount, f0.cache, f0.layout)
+            front = f1
+            f = f1
         }
         if (f != null) {
             val exact = f.scale == core.scale && f.tx == core.tx && f.ty == core.ty && f.version == core.version
