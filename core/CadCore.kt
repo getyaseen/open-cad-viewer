@@ -253,6 +253,12 @@ class CadCore(private val dp: Float) {
         if (width > 0) fit() else needFit = true
     }
 
+    /** Starts a new, empty drawing (in mm) to draw on; save it as DXF. Picks the Line tool. */
+    fun newDrawing() {
+        setDocument(DxfReader.blank())
+        selectTool(LINE)
+    }
+
     /** Closes the drawing (Quit): back to an empty view. */
     fun closeDocument() {
         doc = null
@@ -481,7 +487,13 @@ class CadCore(private val dp: Float) {
     fun fit() {
         val b = batch ?: return
         if (width == 0 || height == 0) { needFit = true; return }
-        if (b.minX > b.maxX) { scale = 1f; tx = width / 2f; ty = height / 2f; redraw(); return }
+        if (b.minX > b.maxX) {
+            // nothing drawn yet: show about 12 m across, with 0,0 near the lower left
+            scale = width / 12000f
+            tx = width / 2f - 5000f * scale
+            ty = height / 2f + 3000f * scale
+            redraw(); return
+        }
         val fb = if (layoutCur == null) b.fitBox else null
         val fx0 = fb?.get(0) ?: b.minX; val fy0 = fb?.get(1) ?: b.minY
         val fx1 = fb?.get(2) ?: b.maxX; val fy1 = fb?.get(3) ?: b.maxY
@@ -1135,8 +1147,8 @@ class CadCore(private val dp: Float) {
             COORD -> "Tap a point to read its X and Y.$hold"
             PEN -> "Draw with one finger. Use two fingers to zoom"
             NOTE -> "Tap where the note should go"
-            LINE -> "Tap the start point, then \"123 Type length\" (top) for an exact length like 5m.$hold"
-            CIRCLE -> "Tap the centre, then \"123 Type length\" (top) for an exact radius, or tap a second point"
+            LINE -> "Tap the start point, then the end point. For an exact length use By value in the panel on the right.$hold"
+            CIRCLE -> "Tap the centre, then a point on the circle. For an exact radius use By value in the panel on the right"
             TEXT -> "Tap where the text should go"
             ANGLE -> "Tap a point on the first side, then the corner, then a point on the second side.$hold"
             RADIUS -> "Tap a circle or arc to read its radius, diameter and length"

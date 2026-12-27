@@ -12,6 +12,33 @@ object DxfReader {
         return readText(text, utf8)
     }
 
+    /** A new, empty drawing in millimetres (DXF R12, which every AutoCAD opens), ready to draw on. */
+    fun blank(): CadDocument {
+        val sb = StringBuilder()
+        fun g(c: Int, v: String) { sb.append(c).append('\n').append(v).append('\n') }
+        g(0, "SECTION"); g(2, "HEADER")
+        g(9, "\$ACADVER"); g(1, "AC1009")
+        g(9, "\$INSUNITS"); g(70, "4")
+        g(9, "\$EXTMIN"); g(10, "0.0"); g(20, "0.0"); g(30, "0.0")
+        g(9, "\$EXTMAX"); g(10, "10000.0"); g(20, "7000.0"); g(30, "0.0")
+        g(0, "ENDSEC")
+        g(0, "SECTION"); g(2, "TABLES")
+        g(0, "TABLE"); g(2, "LTYPE"); g(70, "1")
+        g(0, "LTYPE"); g(2, "CONTINUOUS"); g(70, "0"); g(3, "Solid line"); g(72, "65"); g(73, "0"); g(40, "0.0")
+        g(0, "ENDTAB")
+        g(0, "TABLE"); g(2, "LAYER"); g(70, "1")
+        g(0, "LAYER"); g(2, "0"); g(70, "0"); g(62, "7"); g(6, "CONTINUOUS")
+        g(0, "ENDTAB")
+        g(0, "TABLE"); g(2, "STYLE"); g(70, "1")
+        g(0, "STYLE"); g(2, "STANDARD"); g(70, "0"); g(40, "0.0"); g(41, "1.0"); g(50, "0.0"); g(71, "0"); g(42, "2.5"); g(3, "txt"); g(4, "")
+        g(0, "ENDTAB")
+        g(0, "ENDSEC")
+        g(0, "SECTION"); g(2, "BLOCKS"); g(0, "ENDSEC")
+        g(0, "SECTION"); g(2, "ENTITIES"); g(0, "ENDSEC")
+        g(0, "EOF")
+        return readText(sb.toString(), true)
+    }
+
     /** Reads DXF text that the caller has already decoded. */
     @Throws(DxfException::class)
     fun readText(decoded: String, utf8: Boolean): CadDocument {

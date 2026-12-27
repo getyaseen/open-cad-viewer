@@ -305,6 +305,7 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
                                                                                   t("Radius", 26), t("Diameter", 27)]),
             Cat(label: "Color", icon: "paintpalette", tools: []),
             Cat(label: "Tool", icon: "wrench.and.screwdriver", tools: [
+                a("New drawing") { [weak self] in self?.newDrawing() },
                 a("Find") { [weak self] in self?.findText() },
                 a("Share image") { [weak self] in self?.shareImage() },
                 a("Share PDF") { [weak self] in self?.sharePDF() },
@@ -459,7 +460,17 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         homeStack.addArrangedSubview(tag)
         homeStack.setCustomSpacing(24, after: tag)
         homeStack.addArrangedSubview(open)
-        homeStack.setCustomSpacing(28, after: open)
+        // An empty sheet to draw on from scratch
+        var nc = UIButton.Configuration.bordered()
+        nc.title = "New drawing"
+        nc.baseForegroundColor = accent
+        nc.cornerStyle = .capsule
+        nc.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 24, bottom: 10, trailing: 24)
+        let newBtn = UIButton(configuration: nc)
+        newBtn.addAction(UIAction { [weak self] _ in self?.newDrawing() }, for: .touchUpInside)
+        homeStack.setCustomSpacing(12, after: open)
+        homeStack.addArrangedSubview(newBtn)
+        homeStack.setCustomSpacing(28, after: newBtn)
         homeStack.addArrangedSubview(recentStack)
         recentStack.widthAnchor.constraint(equalTo: homeStack.widthAnchor).isActive = true
         homeStack.addArrangedSubview(spacer)
@@ -980,6 +991,30 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
                                                    ("White / black", 7), ("Grey", 8), ("Orange", 30), ("ByLayer", 256)]
 
     /// Quit the drawing: back to the start screen (asks first when there are unsaved changes).
+    /// An empty drawing in mm to draw on from scratch (asks first when there are unsaved changes).
+    private func newDrawing() {
+        let start = { [weak self] in
+            guard let self = self else { return }
+            self.fileName = "New drawing"
+            self.home.isHidden = true
+            self.topBarBox.isHidden = false
+            self.openCat = -1
+            self.core.newDrawing()
+            self.canvas.toolChanged()
+            self.navigationItem.prompt = nil
+            self.updateTitle()
+            self.refreshBars()
+            self.statusLabel.text = "New drawing (mm). Line is ready: tap two points, or use By value for an exact length. Save makes a DXF."
+        }
+        if core.modified {
+            let a = UIAlertController(title: "Start a new drawing?", message: "Your changes are not saved.", preferredStyle: .alert)
+            a.addAction(UIAlertAction(title: "New drawing", style: .destructive) { _ in start() })
+            a.addAction(UIAlertAction(title: "Save first", style: .default) { [weak self] _ in self?.saveDXF() })
+            a.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            present(a, animated: true)
+        } else { start() }
+    }
+
     private func closeDrawing() {
         guard core.doc != nil else { return }
         let close = { [weak self] in

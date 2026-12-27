@@ -231,7 +231,7 @@ class Mat2(val a: Double, val b: Double, val c: Double, val d: Double, val e: Do
 class FloatList(cap: Int = 64) {
     var a = FloatArray(if (cap < 4) 4 else cap)
     var n = 0
-    fun add(v: Float) { if (n == a.size) a = a.copyOf(n * 2); a[n++] = v }
+    fun add(v: Float) { if (n == a.size) a = a.copyOf(maxOf(8, n * 2)); a[n++] = v }
     fun add2(x: Float, y: Float) { add(x); add(y) }
     fun addAll(v: FloatArray) { for (x in v) add(x) }
     /** The values; shares the store when it is exactly full (no copy), which later adds never change. */

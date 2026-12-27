@@ -145,6 +145,15 @@ class MainActivity : AppCompatActivity() {
         cad.onAskText = { title, cb -> askText(title, cb) }
         cad.onEdited = { updateTitle() }
         findViewById<View>(R.id.openBtn).setOnClickListener { pickFile() }
+        // "New drawing" under "Open drawing" on the start screen: an empty sheet to draw on
+        findViewById<View>(R.id.openBtn).let { ob ->
+            val parent = ob.parent as LinearLayout
+            val nb = com.google.android.material.button.MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = "New drawing"; isAllCaps = false
+                setOnClickListener { newDrawing() }
+            }
+            parent.addView(nb, parent.indexOfChild(ob) + 1)
+        }
         buildBars()
         status.text = "Open a DWG or DXF drawing to start"
         findViewById<View>(R.id.recentClear).setOnClickListener { saveRecent(emptyList()); showRecent() }
@@ -232,10 +241,10 @@ class MainActivity : AppCompatActivity() {
                 listOf(C.DIM, C.DIM_LINEAR, C.DIM_ANGULAR, C.DIM_RADIUS, C.DIM_DIAMETER)),
             Cat("Color", R.drawable.ic_cat_color, emptyList(), emptyList()),
             Cat("Tool", R.drawable.ic_cat_tools,
-                listOf("Find" to { findText() }, "Share image" to { shareImage() }, "Share PDF" to { sharePdf() },
+                listOf("New drawing" to { newDrawing() }, "Find" to { findText() }, "Share image" to { shareImage() }, "Share PDF" to { sharePdf() },
                     "Background" to { cad.darkBg = !cad.darkBg }, "Recent" to { showRecentDialog() },
                     "Close drawing" to { closeDrawing() }, "About" to { showAbout() }),
-                listOf(null, null, null, null, null, null, null)),
+                listOf(null, null, null, null, null, null, null, null)),
             Cat("Layout", R.drawable.ic_cat_layout, emptyList(), emptyList()),
         )
         val row = findViewById<LinearLayout>(R.id.catRow)
@@ -608,6 +617,31 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    /** An empty drawing in mm to draw on from scratch (asks first when there are unsaved changes). */
+    private fun newDrawing() {
+        fun start() {
+            fileName = "New drawing"
+            empty.visibility = View.GONE
+            findViewById<View>(R.id.topBar).visibility = View.VISIBLE
+            cad.setDocument(DxfReader.blank())
+            cad.core.selectTool(CadCore.LINE)
+            openCat = -1
+            refreshBars()
+            toolbar.subtitle = null
+            updateTitle()
+            status.text = "New drawing (mm). Line is ready: tap two points, or use By value for an exact length. Save makes a DXF."
+        }
+        if (cad.doc?.modified == true) {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Start a new drawing?")
+                .setMessage("Your changes to this drawing are not saved.")
+                .setPositiveButton("New drawing") { _, _ -> start() }
+                .setNeutralButton("Save first") { _, _ -> saveCurrent() }
+                .setNegativeButton("Cancel", null)
+                .show()
+        } else start()
     }
 
     /** Quit the drawing: back to the start screen (asks first when there are unsaved changes). */
