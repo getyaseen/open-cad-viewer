@@ -609,6 +609,7 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
             var types: [UTType] = [.data]
             if let dwg = UTType(filenameExtension: "dwg") { types.insert(dwg, at: 0) }
             if let dxf = UTType(filenameExtension: "dxf") { types.insert(dxf, at: 0) }
+            types.append(.pdf)
             let p = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
             p.delegate = self
             self.present(p, animated: true)
@@ -686,7 +687,7 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
                     self.core.setDocument(d: doc)
                     self.navigationItem.prompt = doc.startLayout?.name
                     self.updateTitle()
-                    self.statusLabel.text = self.core.summary()
+                    self.statusLabel.text = self.pdfNote ?? self.core.summary()
                     self.refreshBars()
                 }
             } catch {
@@ -702,6 +703,8 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         t.start()
     }
 
+    private var pdfNote: String?
+
     private struct OpenError: LocalizedError {
         let errorDescription: String?
         init(_ m: String) { errorDescription = m }
@@ -715,6 +718,23 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         let magic = String(decoding: head, as: UTF8.self)
         var dxfURL = url
         var fromDwg = false
+        pdfNote = nil
+        if magic.hasPrefix("%PDF") {
+            DispatchQueue.main.async { self.statusLabel.text = "Reading PDF…" }
+            let data = try Data(contentsOf: url)
+            let latin = String(data: data, encoding: .isoLatin1) ?? ""
+            let r: PdfImportResult
+            do { r = try PdfImport.shared.toDxfLatin1(text: latin) } catch {
+                throw OpenError((error as NSError).localizedDescription)
+            }
+            if r.lines + r.fills + r.texts == 0 {
+                throw OpenError(r.images > 0 ? "This PDF is a picture (a scan), so there are no lines in it to turn into a drawing."
+                                             : "No lines or text were found in this PDF.")
+            }
+            pdfNote = "From PDF: \(r.pages) page\(r.pages == 1 ? "" : "s"), \(r.lines) lines, \(r.fills) filled shapes, \(r.texts) texts"
+                + (r.images > 0 ? " (\(r.images) pictures left out)" : "") + ". Sizes in mm as on the paper. Save makes a DXF."
+            return try DxfReader.shared.readText(decoded: r.dxf, utf8: true)
+        }
         if magic.hasPrefix("AC1") || magic.hasPrefix("AC2") || magic.hasPrefix("MC0") {
             DispatchQueue.main.async { self.statusLabel.text = "Reading DWG…" }
             let out = FileManager.default.temporaryDirectory.appendingPathComponent("converted.dxf")

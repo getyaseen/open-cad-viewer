@@ -262,6 +262,22 @@ object Aci {
     }
 
     fun rgb(i: Int): Int = if (i == 7 || i == 255) FG else (0xFF000000.toInt() or table[i.coerceIn(0, 255)])
+
+    /** Closest AutoCAD colour index for an RGB colour; black, white and near-greys of those go to 7 (black/white). */
+    fun nearest(rgb: Int): Int {
+        val r = (rgb shr 16) and 0xFF; val g = (rgb shr 8) and 0xFF; val b = rgb and 0xFF
+        val mx = maxOf(r, g, b); val mn = minOf(r, g, b)
+        if (mx - mn < 24 && (mx < 70 || mn > 215)) return 7
+        var best = 7; var bd = Int.MAX_VALUE
+        for (i in 1..255) {
+            if (i == 7) continue
+            val t = table[i]
+            val dr = ((t shr 16) and 0xFF) - r; val dg = ((t shr 8) and 0xFF) - g; val db = (t and 0xFF) - b
+            val d = dr * dr * 3 + dg * dg * 4 + db * db * 2
+            if (d < bd) { bd = d; best = i }
+        }
+        return best
+    }
 }
 
 sealed class Prim(val layer: Layer, val color: Int)

@@ -400,7 +400,12 @@ class MainActivity : AppCompatActivity() {
                 src.inputStream().use { it.read(head) }
                 val magic = String(head, Charsets.ISO_8859_1)
                 val isDwg = magic.startsWith("AC1") || magic.startsWith("AC2") || magic.startsWith("MC0")
-                if (isDwg) runOnUiThread { convertDwg(src, File(dir, "converted.dxf")) } else parse(src, false)
+                val isPdf = magic.startsWith("%PDF") || src.inputStream().use { s -> val b = ByteArray(1024); val n = s.read(b); n > 0 && String(b, 0, n, Charsets.ISO_8859_1).contains("%PDF-") }
+                when {
+                    isDwg -> runOnUiThread { convertDwg(src, File(dir, "converted.dxf")) }
+                    isPdf -> importPdf(src)
+                    else -> parse(src, false)
+                }
             } catch (t: Throwable) {
                 fail(t.message ?: "Could not open the file")
             }
@@ -415,6 +420,30 @@ class MainActivity : AppCompatActivity() {
                 code != 0 -> fail("This DWG could not be read (error $code). If it was saved by a very new AutoCAD, save it as DWG 2018 or DXF and try again.")
                 else -> exec.execute { parse(out, true) }
             }
+        }
+    }
+
+    /** PDF -> drawing (lines, fills, text in mm). Runs on the background thread. */
+    private fun importPdf(src: File) {
+        try {
+            runOnUiThread { status.text = "Reading PDF…" }
+            val r = PdfImport.toDxf(src.readBytes())
+            val out = File(src.parentFile, "from-pdf.dxf")
+            out.writeText(r.dxf)
+            if (r.lines + r.fills + r.texts == 0) {
+                fail(if (r.images > 0) "This PDF is a picture (a scan), so there are no lines in it to turn into a drawing."
+                     else "No lines or text were found in this PDF.")
+                return
+            }
+            parse(out, false)
+            runOnUiThread {
+                status.text = "From PDF: ${r.pages} page${if (r.pages == 1) "" else "s"}, ${r.lines} lines, ${r.fills} filled shapes, ${r.texts} texts" +
+                    (if (r.images > 0) " (${r.images} pictures left out)" else "") + ". Sizes in mm as on the paper. Save makes a DXF."
+            }
+        } catch (e: OutOfMemoryError) {
+            fail("This PDF is too large to turn into a drawing on this phone.")
+        } catch (t: Throwable) {
+            fail(t.message ?: "Could not read this PDF")
         }
     }
 
