@@ -9,7 +9,8 @@ defaults:
 
 jobs:
   ios:
-    runs-on: macos-15
+    # Intel Macs: GitHub's Apple-chip Macs are often too busy to take the job
+    runs-on: macos-15-intel
     timeout-minutes: 75
     env:
       BUNDLE_ID: com.juraijlabs.opencadviewer
