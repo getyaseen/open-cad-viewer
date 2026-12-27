@@ -723,10 +723,9 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
             DispatchQueue.main.async { self.statusLabel.text = "Reading PDF…" }
             let data = try Data(contentsOf: url)
             let latin = String(data: data, encoding: .isoLatin1) ?? ""
-            let r: PdfImportResult
-            do { r = try PdfImport.shared.toDxfLatin1(text: latin) } catch {
-                throw OpenError((error as NSError).localizedDescription)
-            }
+            let converted = Result { try PdfImport.shared.toDxfLatin1(text: latin) }
+            if case .failure(let e) = converted { throw OpenError((e as NSError).localizedDescription) }
+            guard case .success(let r) = converted else { throw OpenError("This PDF could not be read.") }
             if r.lines + r.fills + r.texts == 0 {
                 throw OpenError(r.images > 0 ? "This PDF is a picture (a scan), so there are no lines in it to turn into a drawing."
                                              : "No lines or text were found in this PDF.")
