@@ -254,7 +254,7 @@ class CadCore(private val dp: Float) {
     }
 
     /** Starts a new, empty drawing (in mm) to draw on; save it as DXF. Picks the Line tool. */
-    fun newDrawing() {
+    fun startNewDrawing() {
         setDocument(DxfReader.blank())
         selectTool(LINE)
     }

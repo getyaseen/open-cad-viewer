@@ -999,7 +999,7 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
             self.home.isHidden = true
             self.topBarBox.isHidden = false
             self.openCat = -1
-            self.core.newDrawing()
+            self.core.startNewDrawing()
             self.canvas.toolChanged()
             self.navigationItem.prompt = nil
             self.updateTitle()
