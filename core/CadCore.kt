@@ -152,6 +152,7 @@ class CadCore(private val dp: Float) {
         const val POLYLINE = 21; const val ARC = 22; const val ELLIPSE = 23; const val CONT = 24
         const val DIM_LINEAR = 25; const val DIM_RADIUS = 26; const val DIM_DIAMETER = 27; const val DIM_ANGULAR = 28
         const val OFFSET = 29; const val LAYER_OFF = 30; const val LAYER_ISO = 31; const val LAYER_CUR = 32
+        const val PDF_AREA = 33
         /** Tools that add new objects: allowed on the active layout (MF) too, as in DWG FastView. */
         val CREATE_TOOLS = setOf(PEN, NOTE, LINE, CIRCLE, TEXT, RECT, CLOUD, ARROW, DIM, POLYLINE, ARC, ELLIPSE,
             DIM_LINEAR, DIM_RADIUS, DIM_DIAMETER, DIM_ANGULAR)
@@ -525,6 +526,13 @@ class CadCore(private val dp: Float) {
      * (or layout sheet); otherwise the part on screen ([vw] x [vh]) is fitted to the page.
      */
     fun pdfView(pw: Float, ph: Float, vw: Int, vh: Int, whole: Boolean): FloatArray {
+        val a = pdfArea
+        if (a != null && usePdfArea && pdfAreaLayout === layoutCur) {
+            val w = (a[2] - a[0]).coerceAtLeast(1e-6f); val h = (a[3] - a[1]).coerceAtLeast(1e-6f)
+            val s = min(pw / w, ph / h)
+            clipNext = true
+            return floatArrayOf(s, pw / 2 - (a[0] + a[2]) / 2 * s, ph / 2 + (a[1] + a[3]) / 2 * s)
+        }
         val b = batch
         if (whole && b != null && b.minX <= b.maxX) {
             var x0 = b.minX; var x1 = b.maxX; var y0 = b.minY; var y1 = b.maxY
@@ -540,6 +548,48 @@ class CadCore(private val dp: Float) {
     /** Selection, measuring marks, magnifier crosshair and pen stroke only. */
     fun renderOverlays(p: Painter) = drawOverlays(p)
 
+    // ---- PDF of a chosen area
+    /** The area picked for the PDF, in the current space (x0, y0, x1, y1). */
+    private var pdfArea: FloatArray? = null
+    /** True while the PDF should cover only [pdfArea]. */
+    var usePdfArea = false
+    private var pdfAreaShown = false
+    private var clipNext = false
+    private var areaDone: (() -> Unit)? = null
+    private var toolBeforeArea = PAN
+
+    /** True when an area has been picked for the current view (Model or this layout). */
+    fun hasPdfArea(): Boolean = pdfArea != null && pdfAreaLayout === layoutCur
+    private var pdfAreaLayout: Layout? = null
+
+    /** Paper direction that suits the picked area: true landscape, false portrait, null no area. */
+    fun pdfAreaLandscape(): Boolean? {
+        val a = pdfArea ?: return null
+        if (!usePdfArea || pdfAreaLayout !== layoutCur) return null
+        return (a[2] - a[0]) >= (a[3] - a[1])
+    }
+
+    /** Lets the user tap two corners of the area to print; [done] runs once both are picked. */
+    fun pickPdfArea(done: () -> Unit) {
+        if (doc == null) return
+        if (tool != PDF_AREA) toolBeforeArea = tool
+        areaDone = done
+        tool = PDF_AREA
+        pts.clear(); lastAim = null
+        status("Tap one corner of the area to save as PDF, then the opposite corner (or drag the cursor)")
+        redraw()
+    }
+
+    /** Stops picking an area (Cancel). */
+    fun cancelPdfArea() {
+        if (tool == PDF_AREA) { tool = toolBeforeArea; pts.clear(); hint() }
+        areaDone = null; pdfAreaShown = false
+        redraw()
+    }
+
+    /** Hides the blue frame of the picked area again (after saving). */
+    fun hidePdfArea() { pdfAreaShown = false; redraw() }
+
     /** Draws the drawing (no overlays) with any view; used for the screen, magnifier, PNG and PDF. */
     /** Number of drawing parts in the current view; grows by the new objects when something is drawn. */
     val partCount: Int get() = batch?.parts?.size ?: 0
@@ -554,6 +604,19 @@ class CadCore(private val dp: Float) {
     }
 
     fun renderView(p: Painter, s: Float, tx: Float, ty: Float, dark: Boolean, w: Int, h: Int) {
+        val a = pdfArea
+        if (clipNext && a != null) {
+            clipNext = false
+            p.clear(if (dark) 0xFF121212.toInt() else 0xFFFFFFFF.toInt())
+            p.pushClip(a[0] * s + tx, -a[3] * s + ty, a[2] * s + tx, -a[1] * s + ty)
+            renderInner(p, s, tx, ty, dark, w, h)
+            p.popClip()
+            return
+        }
+        renderInner(p, s, tx, ty, dark, w, h)
+    }
+
+    private fun renderInner(p: Painter, s: Float, tx: Float, ty: Float, dark: Boolean, w: Int, h: Int) {
         val d = doc
         val l = layoutCur
         if (d == null || l == null) {
@@ -656,8 +719,18 @@ class CadCore(private val dp: Float) {
                 fixed(ang * 180 / PI, 1) + "°", 0xFFFFFFFF.toInt(), labelBg, 18 * dp)
         }
         for (m in marks) if (m.layout === layoutCur) drawMark(p, d, m)
+        pdfArea?.let { af ->
+            val a = DoubleArray(4) { af[it].toDouble() }
+            if ((tool == PDF_AREA || pdfAreaShown) && pdfAreaLayout === layoutCur) p.polygon(floatArrayOf(sx(a[0]), sy(a[1]), sx(a[2]), sy(a[1]), sx(a[2]), sy(a[3]), sx(a[0]), sy(a[3])),
+                0x2242A5F5, 0xFF42A5F5.toInt(), 2 * dp)
+        }
+        if (pts.isNotEmpty() && tool == PDF_AREA) {
+            val a = pts[0]; val c = cursorPoint ?: lastAim
+            if (c != null) p.polygon(floatArrayOf(sx(a[0]), sy(a[1]), sx(c[0]), sy(a[1]), sx(c[0]), sy(c[1]), sx(a[0]), sy(c[1])),
+                0x2242A5F5, 0xFF42A5F5.toInt(), 2 * dp)
+        }
         if (pts.isNotEmpty()) {
-            if (tool == RECT || tool == CLOUD) {
+            if (tool == RECT || tool == CLOUD || tool == PDF_AREA) {
                 // nothing extra: the first corner dot is enough
             } else if (tool == AREA && pts.size >= 3) {
                 val xy = FloatArray(pts.size * 2)
@@ -858,7 +931,7 @@ class CadCore(private val dp: Float) {
     private var cursor: FloatArray? = null
     private var cursorPoint: DoubleArray? = null
     private val POINT_TOOLS = setOf(DIST, AREA, ANGLE, COORD, LINE, CIRCLE, RECT, CLOUD, ARROW, DIM, MOVE, COPY, ROTATE, SCALE,
-        POLYLINE, ARC, ELLIPSE, CONT, DIM_LINEAR, DIM_ANGULAR)
+        POLYLINE, ARC, ELLIPSE, CONT, DIM_LINEAR, DIM_ANGULAR, PDF_AREA)
 
     /** True when one-finger drags place points with a cursor (two fingers then move and zoom). */
     fun usesCursor(): Boolean = doc != null && tool in POINT_TOOLS
@@ -1831,7 +1904,7 @@ class CadCore(private val dp: Float) {
     fun tap(x: Float, y: Float) {
         val d = doc ?: return
         val inLayout = layoutCur != null
-        if (inLayout && tool !in MEASURE_TOOLS && !(tool in CREATE_TOOLS && canDrawHere()) && tool !in setOf(LAYER_OFF, LAYER_ISO, LAYER_CUR)) {
+        if (inLayout && tool !in MEASURE_TOOLS && tool != PDF_AREA && !(tool in CREATE_TOOLS && canDrawHere()) && tool !in setOf(LAYER_OFF, LAYER_ISO, LAYER_CUR)) {
             status(if (tool in CREATE_TOOLS) "This layout's objects are kept in a part of the file the app can't change. Draw in Model or on the main layout"
                    else "Selecting and editing objects work in Model. Drawing, markup and measuring work here too")
             return
@@ -1845,6 +1918,24 @@ class CadCore(private val dp: Float) {
             pts.add(snap(x, y)); lastAim = null; pendingSize = null
             applyTypedLength(d, pend)
             redraw()
+            return
+        }
+        if (tool == PDF_AREA) {
+            val p = localOf(x, y)
+            if (pts.isEmpty()) { pts.add(p); lastAim = null; status("Now tap the opposite corner"); redraw(); return }
+            val q = pts[0]
+            pts.clear()
+            if (abs(sx(p[0]) - sx(q[0])) < 8 * dp || abs(sy(p[1]) - sy(q[1])) < 8 * dp) {
+                status("That area is too small. Tap one corner, then the opposite corner"); redraw(); return
+            }
+            pdfArea = floatArrayOf(min(p[0], q[0]).toFloat(), min(p[1], q[1]).toFloat(), maxOf(p[0], q[0]).toFloat(), maxOf(p[1], q[1]).toFloat())
+            pdfAreaLayout = layoutCur
+            usePdfArea = true; pdfAreaShown = true
+            tool = toolBeforeArea
+            hint()
+            val cb = areaDone; areaDone = null
+            redraw()
+            cb?.invoke()
             return
         }
         when (tool) {

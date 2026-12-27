@@ -476,7 +476,7 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
                   mono: Boolean = false, whole: Boolean = false, quality: Int = 0) {
         val w = width.coerceAtLeast(1)
         val h = height.coerceAtLeast(1)
-        val land = landscape ?: (w >= h)
+        val land = landscape ?: core.pdfAreaLandscape() ?: (w >= h)
         val pw = if (land) maxOf(paper.first, paper.second) else min(paper.first, paper.second)
         val ph = if (land) min(paper.first, paper.second) else maxOf(paper.first, paper.second)
         val margin = 18f

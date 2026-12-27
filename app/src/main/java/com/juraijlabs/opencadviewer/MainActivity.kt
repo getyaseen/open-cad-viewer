@@ -510,6 +510,7 @@ class MainActivity : AppCompatActivity() {
     private var pdfOrient = 0 // 0 = auto, 1 = portrait, 2 = landscape
     private var pdfMono = false
     private var pdfWhole = true
+    private var pdfPick = false
     private var pdfQuality = 0
 
     /** PDF settings like DWG FastView: paper size, orientation, colour, and what to print. */
@@ -534,18 +535,25 @@ class MainActivity : AppCompatActivity() {
         spinner("Paper size", paperSizes.map { it.first }, pdfPaper) { pdfPaper = it }
         spinner("Orientation", listOf("Automatic", "Portrait", "Landscape"), pdfOrient) { pdfOrient = it }
         spinner("Colour", listOf("Colour", "Black and white"), if (pdfMono) 1 else 0) { pdfMono = it == 1 }
-        spinner("Print", listOf("Whole drawing / sheet", "What is on screen"), if (pdfWhole) 0 else 1) { pdfWhole = it == 0 }
+        spinner("Print", listOf("Whole drawing / sheet", "What is on screen", "Choose an area (tap two corners)"),
+            if (pdfPick) 2 else if (pdfWhole) 0 else 1) { pdfWhole = it == 0; pdfPick = it == 2 }
         spinner("Quality", listOf("High: sharp text (300 dpi, a few MB)", "Small file (200 dpi, compressed)", "Vector lines (zoomable, can be large)"), pdfQuality) { pdfQuality = it }
         MaterialAlertDialogBuilder(this)
             .setTitle("Export PDF")
             .setView(box)
-            .setPositiveButton("Share") { _, _ ->
-                val f = File(shareDir(), baseName() + ".pdf")
-                FileOutputStream(f).use {
-                    cad.exportPdf(it, paperSizes[pdfPaper].second, when (pdfOrient) { 1 -> false; 2 -> true; else -> null }, pdfMono, pdfWhole, pdfQuality)
+            .setPositiveButton(if (pdfPick) "Choose area" else "Share") { _, _ ->
+                fun export(area: Boolean) {
+                    val f = File(shareDir(), baseName() + ".pdf")
+                    cad.core.usePdfArea = area
+                    try {
+                        FileOutputStream(f).use {
+                            cad.exportPdf(it, paperSizes[pdfPaper].second, when (pdfOrient) { 1 -> false; 2 -> true; else -> null }, pdfMono, pdfWhole && !area, pdfQuality)
+                        }
+                    } finally { cad.core.usePdfArea = false; cad.core.hidePdfArea() }
+                    status.text = "PDF ready: ${f.length() / 1024} KB"
+                    shareFile(f, "application/pdf")
                 }
-                status.text = "PDF ready: ${f.length() / 1024} KB"
-                shareFile(f, "application/pdf")
+                if (pdfPick) cad.core.pickPdfArea { cad.post { export(true) } } else export(false)
             }
             .setNegativeButton("Cancel", null)
             .show()

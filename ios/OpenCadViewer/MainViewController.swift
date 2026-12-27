@@ -889,6 +889,12 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         let msg = "Paper \(paperSizes[pdfPaper].0) • \(orient[pdfOrient]) • \(pdfMono ? "Black and white" : "Colour") • \(pdfWhole ? "Whole drawing" : "What is on screen") • \(["High quality", "Small file", "Vector"][pdfQuality])"
         let a = UIAlertController(title: "Export PDF", message: msg, preferredStyle: .actionSheet)
         a.addAction(UIAlertAction(title: "Share PDF", style: .default) { [weak self] _ in self?.writePDF() })
+        a.addAction(UIAlertAction(title: "Choose an area, then share", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.core.pickPdfArea { [weak self] in
+                DispatchQueue.main.async { self?.writePDF(area: true) }
+            }
+        })
         a.addAction(UIAlertAction(title: "Paper size…", style: .default) { [weak self] _ in
             guard let self = self else { return }
             self.choose(title: "Paper size", options: self.paperSizes.map { $0.0 }) { self.pdfPaper = $0; self.sharePDF() }
@@ -911,12 +917,14 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         present(a, animated: true)
     }
 
-    private func writePDF() {
+    private func writePDF(area: Bool = false) {
         let base = (fileName as NSString).deletingPathExtension
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(base + ".pdf")
         let land: Bool? = pdfOrient == 0 ? nil : pdfOrient == 2
+        core.usePdfArea = area
+        defer { core.usePdfArea = false; core.hidePdfArea() }
         do {
-            try canvas.exportPDF(to: url, paper: paperSizes[pdfPaper].1, landscape: land, mono: pdfMono, whole: pdfWhole, quality: pdfQuality)
+            try canvas.exportPDF(to: url, paper: paperSizes[pdfPaper].1, landscape: land, mono: pdfMono, whole: pdfWhole && !area, quality: pdfQuality)
             if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int {
                 statusLabel.text = "PDF ready: \(size / 1024) KB"
             }

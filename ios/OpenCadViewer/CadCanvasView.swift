@@ -467,7 +467,7 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
     func exportPDF(to url: URL, paper: CGSize = CGSize(width: 595, height: 842), landscape: Bool? = nil,
                    mono: Bool = false, whole: Bool = false, quality: Int = 0) throws {
         let w = max(bounds.width, 1), h = max(bounds.height, 1)
-        let land = landscape ?? (w >= h)
+        let land = landscape ?? core.pdfAreaLandscape()?.boolValue ?? (w >= h)
         let long = max(paper.width, paper.height), short = min(paper.width, paper.height)
         let page = land ? CGRect(x: 0, y: 0, width: long, height: short) : CGRect(x: 0, y: 0, width: short, height: long)
         let margin: CGFloat = 18
