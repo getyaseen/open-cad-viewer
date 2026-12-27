@@ -21,6 +21,8 @@ if [ ! -d "$SRC/.git" ]; then
   git -C "$SRC" fetch -q --depth 1 origin "$COMMIT"
   git -C "$SRC" checkout -q FETCH_HEAD
 fi
+# Our small fixes to LibreDWG (binary DXF block names); safe to run more than once.
+python3 "$ROOT/scripts/patch-libredwg.py" "$SRC"
 # _DARWIN_C_SOURCE: LibreDWG asks for strict POSIX, which makes Apple hide memmem() and friends.
 COMMON=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS_RELEASE="-O1" -DCMAKE_C_FLAGS="-D_DARWIN_C_SOURCE"
         -DBUILD_SHARED_LIBS=OFF -DLIBREDWG_LIBONLY=ON -DLIBREDWG_DISABLE_JSON=ON

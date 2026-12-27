@@ -56,7 +56,7 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
         core.onRedraw = { invalidate() }
     }
 
-    fun setDocument(d: CadDocument) { core.setDocument(d) }
+    fun setDocument(d: CadDocument) { front?.bmp?.recycle(); front = null; core.setDocument(d) }
     fun showLayout(l: Layout?) = core.showLayout(l)
     fun rebuild() = core.rebuild()
     fun fit() = core.fit()
@@ -94,9 +94,9 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
     private val caches = IdentityHashMap<Batch, BatchCache>()
     private var cacheVersion = -1
 
-    private fun cacheFor(b: Batch): BatchCache {
+    private fun cacheFor(b: Batch): BatchCache = synchronized(caches) {
         if (cacheVersion != core.cacheVersion) { caches.clear(); cacheVersion = core.cacheVersion }
-        return caches.getOrPut(b) { BatchCache(b) }
+        caches.getOrPut(b) { BatchCache(b) }
     }
 
     /** [cull] (vector PDF): only lines and fills that fall inside the clip are written, which keeps files small. */
@@ -252,50 +252,99 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
         }
     }
 
-    // The drawing is kept as a picture and only redrawn when the view or the drawing changes. While panning and
-    // zooming the picture is just moved and scaled; measurements and the cursor are drawn on top each frame.
-    private var picture: Bitmap? = null
-    private var picScale = 0f
-    private var picTx = 0f
-    private var picTy = 0f
-    private var picVersion = -1
-    private var picDark = true
+    // The drawing is kept as a picture a little larger than the screen. While panning and zooming the picture is
+    // only moved and scaled (instant); the sharp picture for the new view is painted on a background thread and
+    // swapped in when ready, so the screen never waits for the drawing. Measurements and the cursor are drawn on
+    // top every frame.
+    private class Pic(val bmp: Bitmap, val scale: Float, val tx: Float, val ty: Float, val margin: Int,
+                      val version: Int, val dark: Boolean, val w: Int, val h: Int, val parts: Int, val cache: Int, val layout: Layout?)
+
+    private var front: Pic? = null
     private var interacting = false
-    private var picParts = 0
-    private var picCache = -1
-    private var picLayout: Layout? = null
     private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    /** Held while painting the drawing anywhere (screen thread, PDF, picture), so two paints never mix settings. */
+    private val paintLock = Any()
+    private val renderThread = android.os.HandlerThread("cad-render").apply { start() }
+    private val renderHandler = android.os.Handler(renderThread.looper)
+    private var rendering = false
+    private var wanted = false
+    private var spare: Bitmap? = null
+
+    private fun matches(p: Pic, w: Int, h: Int) = p.w == w && p.h == h && p.dark == core.dark && p.layout === core.layout
+
+    /** Asks for a sharp picture of the current view (one paint at a time; the latest view wins). */
+    private fun requestRender() {
+        if (rendering) { wanted = true; return }
+        val w = width; val h = height
+        if (w <= 0 || h <= 0 || core.doc == null) return
+        rendering = true; wanted = false
+        core.prepareView()
+        val m = (minOf(w, h) * 0.25f).toInt()
+        val s = core.scale; val tx = core.tx; val ty = core.ty; val dark = core.dark
+        val ver = core.version; val parts = core.partCount; val cache = core.cacheVersion; val lay = core.layout
+        val bw = w + 2 * m; val bh = h + 2 * m
+        var bmp = spare?.takeIf { it.width == bw && it.height == bh && !it.isRecycled }
+        spare = null
+        if (bmp == null) bmp = try { Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888) } catch (e: OutOfMemoryError) { null }
+        if (bmp == null) { rendering = false; return }
+        val target = bmp
+        renderHandler.post {
+            var ok = true
+            try {
+                synchronized(paintLock) {
+                    core.renderView(AndroidPainter(Canvas(target)), s, tx + m, ty + m, dark, bw, bh)
+                }
+            } catch (t: Throwable) { ok = false }
+            post {
+                rendering = false
+                if (ok && core.doc != null) {
+                    val old = front
+                    front = Pic(target, s, tx, ty, m, ver, dark, w, h, parts, cache, lay)
+                    if (old != null && old.bmp.width == bw && old.bmp.height == bh) spare = old.bmp else old?.bmp?.recycle()
+                } else spare = target
+                invalidate()
+            }
+        }
+    }
 
     override fun onDraw(canvas: Canvas) {
         val w = width; val h = height
         if (w <= 0 || h <= 0) return
-        val pic = picture
-        val fresh = pic != null && pic.width == w && pic.height == h && picVersion == core.version && picDark == core.dark
-        if (interacting && fresh) {
-            canvas.drawColor(if (core.dark) 0xFF121212.toInt() else 0xFFFFFFFF.toInt())
-            val k = core.scale / picScale
-            canvas.save()
-            canvas.translate(core.tx - picTx * k, core.ty - picTy * k)
-            canvas.scale(k, k)
-            canvas.drawBitmap(pic!!, 0f, 0f, bmpPaint)
-            canvas.restore()
-        } else {
-            if (!fresh || picScale != core.scale || picTx != core.tx || picTy != core.ty) {
-                // Something was just drawn and nothing else changed: paint only the new objects onto the picture.
-                val onlyNew = pic != null && pic.width == w && pic.height == h && picDark == core.dark &&
-                    picScale == core.scale && picTx == core.tx && picTy == core.ty && picCache == core.cacheVersion &&
-                    picLayout === core.layout && picParts in 1 until core.partCount
-                val bmp = if (pic != null && pic.width == w && pic.height == h) pic else {
-                    pic?.recycle(); Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                }
-                if (onlyNew) core.renderAppended(AndroidPainter(Canvas(bmp)), picParts, core.scale, core.tx, core.ty, core.dark, w, h)
-                else core.renderView(AndroidPainter(Canvas(bmp)), core.scale, core.tx, core.ty, core.dark, w, h)
-                picParts = core.partCount; picCache = core.cacheVersion; picLayout = core.layout
-                picture = bmp
-                picScale = core.scale; picTx = core.tx; picTy = core.ty
-                picVersion = core.version; picDark = core.dark
+        val bg = if (core.dark) 0xFF121212.toInt() else 0xFFFFFFFF.toInt()
+        if (core.doc == null) {
+            front?.bmp?.recycle(); front = null
+            core.renderView(AndroidPainter(canvas), core.scale, core.tx, core.ty, core.dark, w, h)
+            core.renderOverlays(AndroidPainter(canvas))
+            return
+        }
+        var f = front?.takeIf { matches(it, w, h) }
+        // Something was just drawn and nothing else changed: paint only the new objects onto the picture, at once.
+        if (f != null && !interacting && f.version != core.version && f.scale == core.scale && f.tx == core.tx && f.ty == core.ty &&
+            f.cache == core.cacheVersion && f.parts in 1 until core.partCount && !rendering) {
+            synchronized(paintLock) {
+                core.renderAppended(AndroidPainter(Canvas(f.bmp)), f.parts, f.scale, f.tx + f.margin, f.ty + f.margin, core.dark, f.bmp.width, f.bmp.height)
             }
-            canvas.drawBitmap(picture!!, 0f, 0f, null)
+            f = Pic(f.bmp, f.scale, f.tx, f.ty, f.margin, core.version, f.dark, f.w, f.h, core.partCount, f.cache, f.layout)
+            front = f
+        }
+        if (f != null) {
+            val exact = f.scale == core.scale && f.tx == core.tx && f.ty == core.ty && f.version == core.version
+            if (exact) {
+                canvas.drawBitmap(f.bmp, -f.margin.toFloat(), -f.margin.toFloat(), null)
+            } else {
+                canvas.drawColor(bg)
+                val k = core.scale / f.scale
+                canvas.save()
+                canvas.translate(core.tx - (f.tx + f.margin) * k, core.ty - (f.ty + f.margin) * k)
+                canvas.scale(k, k)
+                canvas.drawBitmap(f.bmp, 0f, 0f, bmpPaint)
+                canvas.restore()
+                // a new sharp picture is painted in the background (also while the finger still moves)
+                requestRender()
+            }
+        } else {
+            canvas.drawColor(bg)
+            requestRender()
         }
         core.renderOverlays(AndroidPainter(canvas))
     }
@@ -462,7 +511,9 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
         val w = width.coerceAtLeast(1)
         val h = height.coerceAtLeast(1)
         val bmp = Bitmap.createBitmap(w * 2, h * 2, Bitmap.Config.ARGB_8888)
-        core.renderView(AndroidPainter(Canvas(bmp)), core.scale * 2, core.tx * 2, core.ty * 2, core.dark, w * 2, h * 2)
+        synchronized(paintLock) {
+            core.renderView(AndroidPainter(Canvas(bmp)), core.scale * 2, core.tx * 2, core.ty * 2, core.dark, w * 2, h * 2)
+        }
         return bmp
     }
 
@@ -474,6 +525,11 @@ class CadView @JvmOverloads constructor(context: Context, attrs: AttributeSet? =
      */
     fun exportPdf(os: OutputStream, paper: Pair<Int, Int> = Pair(595, 842), landscape: Boolean? = null,
                   mono: Boolean = false, whole: Boolean = false, quality: Int = 0) {
+        // the screen's background painter waits meanwhile (black-and-white and area settings are shared)
+        synchronized(paintLock) { exportPdfNow(os, paper, landscape, mono, whole, quality) }
+    }
+
+    private fun exportPdfNow(os: OutputStream, paper: Pair<Int, Int>, landscape: Boolean?, mono: Boolean, whole: Boolean, quality: Int) {
         val w = width.coerceAtLeast(1)
         val h = height.coerceAtLeast(1)
         val land = landscape ?: core.pdfAreaLandscape() ?: (w >= h)

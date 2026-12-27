@@ -7,9 +7,7 @@ object DxfReader {
     /** Reads a DXF from its raw bytes (UTF-8 or Windows-1252). */
     @Throws(DxfException::class)
     fun read(bytes: ByteArray): CadDocument {
-        if (bytes.size >= 18 && bytes.copyOfRange(0, 18).decodeToString() == "AutoCAD Binary DXF") {
-            throw DxfException("Binary DXF files are not supported yet. Please save the drawing as ASCII DXF or DWG.")
-        }
+        if (bytes.size >= 22 && bytes.copyOfRange(0, 18).decodeToString() == "AutoCAD Binary DXF") return readBinary(bytes)
         val (text, utf8) = decodeDxf(bytes)
         return readText(text, utf8)
     }
@@ -85,6 +83,12 @@ object DxfReader {
             throw DxfException("No drawing data found in this file" + (if (firstBad.isNotEmpty()) " (first problem at $firstBad)." else "."))
         }
         if (pairs.isEmpty()) throw DxfException("The file is empty.")
+        return build(pairs)
+    }
+
+    /** Builds the drawing from its (code, value) pairs, read from text or binary DXF. */
+    @Throws(DxfException::class)
+    private fun build(pairs: ArrayList<DxfPair>): CadDocument {
 
         var version = "AC1009"
         var handSeedIdx = -1
@@ -415,6 +419,184 @@ object DxfReader {
             out[2 * k + 1] = if (inv != null) inv[4] * x + inv[5] * y + inv[7] else y
         }
         return out
+    }
+
+    /**
+     * Reads a binary DXF (as LibreDWG writes it straight from a DWG): no text to split or numbers to parse, so big
+     * drawings open much faster. Value sizes follow the group code, as in AutoCAD / LibreDWG.
+     */
+    @Throws(DxfException::class)
+    fun readBinary(b: ByteArray): CadDocument {
+        val n = b.size
+        var p = 22
+        // R13 and older use one-byte group codes (255 + two bytes for big ones)
+        val wide = n > p + 1 && b[p].toInt() == 0 && b[p + 1].toInt() == 0
+        val pairs = ArrayList<DxfPair>(n / 12)
+        val pool = BinPool()
+        var utf8 = false
+        var nextIsVer = false
+        fun u8(i: Int) = b[i].toInt() and 0xFF
+        fun i16(i: Int) = (u8(i) or (u8(i + 1) shl 8)).toShort().toInt()
+        fun i32(i: Int) = u8(i) or (u8(i + 1) shl 8) or (u8(i + 2) shl 16) or (u8(i + 3) shl 24)
+        fun i64(i: Int): Long { var v = 0L; for (k in 7 downTo 0) v = (v shl 8) or u8(i + k).toLong(); return v }
+        try {
+            while (p < n) {
+                val code: Int
+                if (wide) { code = i16(p); p += 2 }
+                else { val c = u8(p); p++; if (c == 255) { code = i16(p); p += 2 } else code = c }
+                val pr: DxfPair = when (binType(code)) {
+                    'S' -> {
+                        var e = p
+                        while (e < n && b[e].toInt() != 0) e++
+                        val v = pool.str(code, b, p, e, utf8)
+                        p = e + 1
+                        v
+                    }
+                    'D' -> { val v = pool.num(code, Double.fromBits(i64(p)), false); p += 8; v }
+                    'h' -> { val v = pool.num(code, i16(p).toDouble(), true); p += 2; v }
+                    'i' -> { val v = pool.num(code, i32(p).toDouble(), true); p += 4; v }
+                    'q' -> { val v = pool.num(code, i64(p).toDouble(), true); p += 8; v }
+                    'b' -> { val v = pool.num(code, u8(p).toDouble(), true); p += 1; v }
+                    'B' -> {
+                        val l = u8(p)
+                        val sb = StringBuilder(l * 2)
+                        for (k in 0 until l) { val x = u8(p + 1 + k); sb.append("0123456789ABCDEF"[x shr 4]).append("0123456789ABCDEF"[x and 15]) }
+                        p += 1 + l
+                        DxfPair(code, sb.toString())
+                    }
+                    else -> throw DxfException("This binary DXF has an unknown group code $code.")
+                }
+                if (nextIsVer && code == 1) {
+                    val v = pr.value.trim()
+                    utf8 = v.length >= 6 && v.startsWith("AC") && (v.substring(2).toIntOrNull() ?: 0) >= 1021
+                }
+                nextIsVer = code == 9 && pr.value == "\$ACADVER"
+                pairs.add(pr)
+                if (code == 0 && pr.value == "EOF") break
+            }
+        } catch (e: IndexOutOfBoundsException) {
+            // cut short: keep what was read
+        }
+        if (pairs.none { it.code == 0 && it.value == "SECTION" }) throw DxfException("No drawing data found in this file.")
+        return build(pairs)
+    }
+
+    /** Value kind of a group code: S text, D real, h int16, i int32, q int64, b byte, B binary chunk. */
+    private fun binType(gc: Int): Char = when {
+        gc < 0 -> 'S'
+        gc <= 9 -> 'S'
+        gc <= 59 -> 'D'
+        gc <= 79 -> 'h'
+        gc <= 99 -> 'i'
+        gc <= 105 -> 'S'
+        gc <= 109 -> '?'
+        gc <= 149 -> 'D'
+        gc <= 169 -> 'q'
+        gc <= 179 -> 'h'
+        gc <= 209 -> '?'
+        gc <= 269 -> 'D'
+        gc <= 289 -> 'h'
+        gc <= 299 -> 'b'
+        gc <= 309 -> 'S'
+        gc <= 319 -> 'B'
+        gc <= 369 -> 'S'
+        gc <= 389 -> 'h'
+        gc <= 399 -> 'S'
+        gc <= 409 -> 'h'
+        gc <= 419 -> 'S'
+        gc <= 429 -> 'i'
+        gc <= 439 -> 'S'
+        gc <= 459 -> 'i'
+        gc <= 469 -> 'D'
+        gc <= 479 -> 'S'
+        gc == 999 -> 'S'
+        gc < 1000 -> '?'
+        gc == 1004 -> 'B'
+        gc <= 1009 -> 'S'
+        gc <= 1059 -> 'D'
+        gc <= 1070 -> 'h'
+        gc == 1071 -> 'i'
+        else -> '?'
+    }
+
+    /** Shares equal pairs from binary DXF: texts by their bytes, numbers by their value. */
+    private class BinPool {
+        private var keys = arrayOfNulls<DxfPair>(1 shl 16)
+        private var count = 0
+
+        fun str(code: Int, b: ByteArray, a: Int, e: Int, utf8: Boolean): DxfPair {
+            val n = e - a
+            var ascii = n <= 24
+            if (ascii) for (k in a until e) if (b[k] < 0) { ascii = false; break }
+            if (!ascii) {
+                val v = if (utf8) b.decodeToString(a, e) else Cp1252.decode(b.copyOfRange(a, e))
+                return DxfPair(code, v)
+            }
+            var h = code * 31 + n
+            for (k in a until e) h = h * 31 + b[k]
+            h = h xor (h ushr 16)
+            val mask = keys.size - 1
+            var i = h and mask
+            while (true) {
+                val x = keys[i] ?: break
+                if (x.code == code && !x.isNum && x.value.length == n && same(b, a, x.value)) return x
+                i = (i + 1) and mask
+            }
+            val sb = CharArray(n) { (b[a + it].toInt() and 0xFF).toChar() }
+            val pr = DxfPair(code, sb.concatToString())
+            put(i, pr)
+            return pr
+        }
+
+        fun num(code: Int, v: Double, int: Boolean): DxfPair {
+            val bits = v.toRawBits()
+            var h = code * 31 + (bits xor (bits ushr 32)).toInt() + (if (int) 7 else 0)
+            h = h xor (h ushr 16)
+            val mask = keys.size - 1
+            var i = h and mask
+            while (true) {
+                val x = keys[i] ?: break
+                if (x.code == code && x.isNum && x.isInt == int && x.num.toRawBits() == bits) return x
+                i = (i + 1) and mask
+            }
+            val pr = DxfPair.number(code, v, int)
+            put(i, pr)
+            return pr
+        }
+
+        private fun same(b: ByteArray, a: Int, s: String): Boolean {
+            for (k in s.indices) if (b[a + k].toInt() != s[k].code) return false
+            return true
+        }
+
+        private fun put(i: Int, pr: DxfPair) {
+            keys[i] = pr
+            if (++count * 2 > keys.size) {
+                // too many to share (mostly unique coordinates): start a fresh table to keep it quick
+                if (keys.size >= (1 shl 21)) { keys = arrayOfNulls(1 shl 16); count = 0; return }
+                val old = keys
+                keys = arrayOfNulls(old.size * 2)
+                count = 0
+                for (x in old) if (x != null) reinsert(x)
+            }
+        }
+
+        private fun reinsert(x: DxfPair) {
+            val mask = keys.size - 1
+            var h: Int
+            if (x.isNum) {
+                val bits = x.num.toRawBits()
+                h = x.code * 31 + (bits xor (bits ushr 32)).toInt() + (if (x.isInt) 7 else 0)
+            } else {
+                h = x.code * 31 + x.value.length
+                for (ch in x.value) h = h * 31 + ch.code.toByte()
+            }
+            h = h xor (h ushr 16)
+            var i = h and mask
+            while (keys[i] != null) i = (i + 1) and mask
+            keys[i] = x
+            count++
+        }
     }
 
     /** Shares equal short (code, value) pairs while reading, without making a string for repeats. */

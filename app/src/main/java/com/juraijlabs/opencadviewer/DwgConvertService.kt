@@ -15,7 +15,8 @@ import java.io.File
 
 object DwgNative {
     init { System.loadLibrary("opencad") }
-    @JvmStatic external fun convert(input: String, output: String): Int
+    /** [binary]: binary DXF (fast); else text DXF. */
+    @JvmStatic external fun convert(input: String, output: String, binary: Boolean): Int
 }
 
 /**
@@ -33,9 +34,10 @@ class DwgConvertService : Service() {
             if (msg.what == MSG_CONVERT) {
                 val input = msg.data.getString("in") ?: ""
                 val output = msg.data.getString("out") ?: ""
+                val binary = msg.data.getBoolean("bin", false)
                 val reply = msg.replyTo
                 Thread(null, {
-                    val code = try { DwgNative.convert(input, output) } catch (t: Throwable) { -3 }
+                    val code = try { DwgNative.convert(input, output, binary) } catch (t: Throwable) { -3 }
                     try { reply?.send(Message.obtain(null, MSG_DONE, code, 0)) } catch (ignored: Exception) { }
                 }, "dwg-reader", 64L * 1024 * 1024).start()
             }
@@ -47,7 +49,7 @@ class DwgConvertService : Service() {
 }
 
 class DwgConverter(private val ctx: Context) {
-    fun convert(input: File, output: File, done: (Int, String?) -> Unit) {
+    fun convert(input: File, output: File, binary: Boolean, done: (Int, String?) -> Unit) {
         val main = Handler(Looper.getMainLooper())
         var finished = false
         var conn: ServiceConnection? = null
@@ -73,6 +75,7 @@ class DwgConverter(private val ctx: Context) {
                     msg.data = Bundle().apply {
                         putString("in", input.absolutePath)
                         putString("out", output.absolutePath)
+                        putBoolean("bin", binary)
                     }
                     msg.replyTo = reply
                     Messenger(binder).send(msg)

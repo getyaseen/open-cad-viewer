@@ -44,7 +44,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ios/libredwg
-          key: libredwg-ios-${{ hashFiles('scripts/build-libredwg-ios.sh', 'scripts/build-libredwg.sh') }}
+          key: libredwg-ios-${{ hashFiles('scripts/build-libredwg-ios.sh', 'scripts/build-libredwg.sh', 'scripts/patch-libredwg.py') }}
 
       - name: Build LibreDWG for iPhone
         run: bash scripts/build-libredwg-ios.sh
@@ -55,7 +55,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ios/libredwg
-          key: libredwg-ios-${{ hashFiles('scripts/build-libredwg-ios.sh', 'scripts/build-libredwg.sh') }}
+          key: libredwg-ios-${{ hashFiles('scripts/build-libredwg-ios.sh', 'scripts/build-libredwg.sh', 'scripts/patch-libredwg.py') }}
 
       - name: Create the Xcode project
         run: |

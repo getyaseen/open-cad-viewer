@@ -12,5 +12,6 @@ kotlin {
     }
     sourceSets {
         getByName("commonMain").kotlin.srcDir("../../core")
+        getByName("iosMain").kotlin.srcDir("../iosMain")
     }
 }

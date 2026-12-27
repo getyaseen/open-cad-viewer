@@ -8,14 +8,15 @@
 #include "out_dxf.h"
 
 /*
- * Reads a DWG file and writes it out as an ASCII DXF of the same version.
+ * Reads a DWG file and writes it out as a DXF of the same version: binary (quick to write and to read,
+ * no numbers turned into text and back) or ASCII.
  * Returns 0 on success, a LibreDWG error code (>= 128) on a critical read/write
  * error, or -2 if the output file could not be created.
  * Runs inside the separate ":dwg" process so a crash can't take the app down.
  */
 JNIEXPORT jint JNICALL
 Java_com_juraijlabs_opencadviewer_DwgNative_convert(JNIEnv *env, jclass clazz,
-                                                    jstring jin, jstring jout)
+                                                    jstring jin, jstring jout, jboolean binary)
 {
     const char *in = (*env)->GetStringUTFChars(env, jin, NULL);
     const char *out = (*env)->GetStringUTFChars(env, jout, NULL);
@@ -38,7 +39,7 @@ Java_com_juraijlabs_opencadviewer_DwgNative_convert(JNIEnv *env, jclass clazz,
         if (!dat.fh) {
             result = -2;
         } else {
-            int e2 = dwg_write_dxf(&dat, &dwg);
+            int e2 = binary ? dwg_write_dxfb(&dat, &dwg) : dwg_write_dxf(&dat, &dwg);
             fclose(dat.fh);
             result = (e2 >= DWG_ERR_CRITICAL) ? e2 : 0;
         }

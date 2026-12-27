@@ -621,7 +621,7 @@ class CadCore(private val dp: Float) {
         val l = layoutCur
         if (d == null || l == null) {
             p.clear(if (dark) 0xFF121212.toInt() else 0xFFFFFFFF.toInt())
-            modelBatch?.let { for (part in it.parts) if (part.visibleAt(s, tx, ty, w, h)) p.drawBatch(part, s, tx, ty, dark, w, h) }
+            modelBatch?.let { drawParts(p, it, s, tx, ty, dark, w, h) }
             return
         }
         val sheet = if (dark) 0xFF121212.toInt() else 0xFFFFFFFF.toInt()
@@ -643,10 +643,33 @@ class CadCore(private val dp: Float) {
             val px = vp.cx - vp.k * (vp.mx - d.originX)
             val py = vp.cy - vp.k * (vp.my - d.originY)
             val vs = (vp.k * s).toFloat(); val vtx = (px * s + tx).toFloat(); val vty = (ty - py * s).toFloat()
-            for (part in b.parts) if (part.visibleAt(vs, vtx, vty, w, h)) p.drawBatch(part, vs, vtx, vty, dark, w, h)
+            drawParts(p, b, vs, vtx, vty, dark, w, h)
             p.popClip()
         }
-        layoutBatch?.let { for (part in it.parts) if (part.visibleAt(s, tx, ty, w, h)) p.drawBatch(part, s, tx, ty, dark, w, h) }
+        layoutBatch?.let { drawParts(p, it, s, tx, ty, dark, w, h) }
+    }
+
+    /**
+     * Draws a batch's parts. Counted by index from a size read once, so a drawing may be painted on another thread
+     * while new objects are being added (they are painted next time).
+     */
+    private fun drawParts(p: Painter, b: Batch, s: Float, tx: Float, ty: Float, dark: Boolean, w: Int, h: Int) {
+        val ps = b.parts
+        val n = ps.size
+        for (i in 0 until n) {
+            val part = ps.getOrNull(i) ?: break
+            if (part.visibleAt(s, tx, ty, w, h)) p.drawBatch(part, s, tx, ty, dark, w, h)
+        }
+    }
+
+    /**
+     * Gets ready everything drawing the current view needs (viewport batches of the layout). Call on the main
+     * thread before handing [renderView] to a background thread, so that thread only reads.
+     */
+    fun prepareView() {
+        val d = doc ?: return
+        val l = layoutCur ?: return
+        for (vp in l.viewports) vpBatch(d, vp)
     }
 
     private fun sx(x: Double) = (x * scale + tx).toFloat()

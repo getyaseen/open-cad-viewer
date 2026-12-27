@@ -6,4 +6,7 @@
    or -2 if the output file can't be created. */
 int ocv_dwg_to_dxf(const char *in_path, const char *out_path);
 
+/* Same, but writes binary DXF (quicker to write and to read). */
+int ocv_dwg_to_dxfb(const char *in_path, const char *out_path);
+
 #endif

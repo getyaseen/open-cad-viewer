@@ -7,7 +7,7 @@
 #include "out_dxf.h"
 #include "dwg_bridge.h"
 
-int ocv_dwg_to_dxf(const char *in_path, const char *out_path)
+static int ocv_convert(const char *in_path, const char *out_path, int binary)
 {
     Dwg_Data dwg;
     Bit_Chain dat;
@@ -28,7 +28,7 @@ int ocv_dwg_to_dxf(const char *in_path, const char *out_path)
         if (!dat.fh) {
             result = -2;
         } else {
-            int e2 = dwg_write_dxf(&dat, &dwg);
+            int e2 = binary ? dwg_write_dxfb(&dat, &dwg) : dwg_write_dxf(&dat, &dwg);
             fclose(dat.fh);
             result = (e2 >= DWG_ERR_CRITICAL) ? e2 : 0;
         }
@@ -36,3 +36,8 @@ int ocv_dwg_to_dxf(const char *in_path, const char *out_path)
     dwg_free(&dwg);
     return result;
 }
+
+int ocv_dwg_to_dxf(const char *in_path, const char *out_path) { return ocv_convert(in_path, out_path, 0); }
+
+/* Binary DXF: quicker to write and to read than text. */
+int ocv_dwg_to_dxfb(const char *in_path, const char *out_path) { return ocv_convert(in_path, out_path, 1); }

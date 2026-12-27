@@ -4,7 +4,26 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /** One DXF group: a group code and its value line. */
-class DxfPair(val code: Int, val value: String)
+class DxfPair private constructor(val code: Int, private var text: String?, val num: Double, private val kind: Byte) {
+    constructor(code: Int, value: String) : this(code, value, Double.NaN, 0)
+
+    /** True for a number read from binary DXF (kept as a number, so it isn't parsed again). */
+    val isNum: Boolean get() = kind.toInt() != 0
+    val isInt: Boolean get() = kind.toInt() == 2
+
+    /** The value as DXF text (numbers are written out the first time they are asked for). */
+    val value: String
+        get() = text ?: (if (kind.toInt() == 2) num.toLong().toString() else numText(num)).also { text = it }
+
+    companion object {
+        fun number(code: Int, v: Double, int: Boolean) = DxfPair(code, null, v, if (int) 2 else 1)
+
+        private fun numText(v: Double): String {
+            if (v == kotlin.math.floor(v) && kotlin.math.abs(v) < 1e15) return v.toLong().toString() + ".0"
+            return v.toString()
+        }
+    }
+}
 
 class Layer(val name: String, var aci: Int, var trueColor: Int?, var visible: Boolean) {
     val color: Int get() = trueColor ?: Aci.rgb(aci)
@@ -35,8 +54,12 @@ class Layout(val name: String, val order: Int, var entities: List<Entity>, val l
 class Sub(val type: String, val p: List<DxfPair>) {
     fun has(code: Int): Boolean { for (x in p) if (x.code == code) return true; return false }
     fun s(code: Int): String? { for (x in p) if (x.code == code) return x.value; return null }
-    fun d(code: Int, def: Double = 0.0): Double { val v = s(code) ?: return def; return FastNum.parse(v) ?: def }
+    fun d(code: Int, def: Double = 0.0): Double {
+        for (x in p) if (x.code == code) { if (x.isNum) return x.num; return FastNum.parse(x.value) ?: def }
+        return def
+    }
     fun i(code: Int, def: Int = 0): Int {
+        for (x in p) if (x.code == code) { if (x.isNum) return x.num.toInt(); break }
         val v = s(code) ?: return def
         FastNum.parseInt(v)?.let { return it }
         return FastNum.parse(v)?.toInt() ?: def

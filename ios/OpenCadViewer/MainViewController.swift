@@ -737,6 +737,15 @@ final class MainViewController: UIViewController, UIDocumentPickerDelegate {
         }
         if magic.hasPrefix("AC1") || magic.hasPrefix("AC2") || magic.hasPrefix("MC0") {
             DispatchQueue.main.async { self.statusLabel.text = "Reading DWG…" }
+            // Quick way first: LibreDWG hands the drawing over as binary DXF, read straight into the engine.
+            let bin = FileManager.default.temporaryDirectory.appendingPathComponent("converted.dxb")
+            try? FileManager.default.removeItem(at: bin)
+            if ocv_dwg_to_dxfb(url.path, bin.path) == 0, let doc = try? IosFiles.shared.readDrawing(path: bin.path) {
+                try? FileManager.default.removeItem(at: bin)
+                return doc
+            }
+            try? FileManager.default.removeItem(at: bin)
+            // Otherwise the older way, through text DXF.
             let out = FileManager.default.temporaryDirectory.appendingPathComponent("converted.dxf")
             try? FileManager.default.removeItem(at: out)
             let code = ocv_dwg_to_dxf(url.path, out.path)

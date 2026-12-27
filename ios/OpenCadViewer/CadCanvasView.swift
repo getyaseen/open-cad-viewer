@@ -290,8 +290,14 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
     // A rendered picture of the drawing, reused while panning/zooming so gestures stay smooth.
     private struct SnapState: Equatable {
         let scale: Float; let tx: Float; let ty: Float; let version: Int32; let dark: Bool; let w: CGFloat; let h: CGFloat
-        var cache: Int32 = 0; var parts: Int32 = 0
+        var cache: Int32 = 0; var parts: Int32 = 0; var margin: CGFloat = 0
     }
+    /// Sharp pictures are painted on this queue, one at a time, so the screen never waits for the drawing.
+    private let renderQueue = DispatchQueue(label: "cad-render", qos: .userInitiated)
+    private var rendering = false
+    /// Held while painting the drawing anywhere (screen picture, PDF, image), so two paints never mix settings.
+    let paintLock = NSLock()
+    private let cacheLock = NSLock()
     private weak var snapLayout: Layout?
     private var snapshot: UIImage?
     private var snapState: SnapState?
@@ -355,10 +361,14 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
         setNeedsDisplay()
     }
 
+    private var cacheIndex: [ObjectIdentifier: Int] = [:]
+
     func cache(for b: Batch) -> BatchCache {
-        if cacheVersion != core.cacheVersion { caches.removeAll(); cacheVersion = core.cacheVersion }
-        if let hit = caches.first(where: { $0.0 === b }) { return hit.1 }
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        if cacheVersion != core.cacheVersion { caches.removeAll(); cacheIndex.removeAll(); cacheVersion = core.cacheVersion }
+        if let i = cacheIndex[ObjectIdentifier(b)], i < caches.count, caches[i].0 === b { return caches[i].1 }
         let c = BatchCache(b)
+        cacheIndex[ObjectIdentifier(b)] = caches.count
         caches.append((b, c))
         return c
     }
@@ -373,43 +383,88 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
         backgroundColor = core.dark ? UIColor(white: 0.07, alpha: 1) : .white
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if interacting, let st = snapState, snapshot != nil, st.version == core.version, st.dark == core.dark {
-            // Pan / zoom: move and scale the last picture on the GPU; it is redrawn sharp when the gesture ends.
-            let k = CGFloat(core.scale / st.scale)
-            let ox = CGFloat(core.tx) - CGFloat(st.tx) * k
-            let oy = CGFloat(core.ty) - CGFloat(st.ty) * k
-            drawingLayer.frame = CGRect(x: ox, y: oy, width: st.w * k, height: st.h * k)
-        } else {
-            let current = SnapState(scale: core.scale, tx: core.tx, ty: core.ty, version: core.version, dark: core.dark, w: w, h: h,
-                                    cache: core.cacheVersion, parts: core.partCount)
-            if snapshot == nil || snapState != current {
+        if core.doc == nil {
+            snapshot = nil; snapState = nil
+            drawingLayer.contents = nil
+            drawingLayer.frame = bounds
+        } else if let st = snapState, snapshot != nil, st.dark == core.dark, st.w == w, st.h == h, snapLayout === core.layout {
+            var st = st
+            // Something was just drawn and nothing else changed: paint only the new objects onto the picture, now.
+            if !interacting && !rendering && st.version != core.version && st.scale == core.scale && st.tx == core.tx && st.ty == core.ty &&
+                st.cache == core.cacheVersion && st.parts > 0 && st.parts < core.partCount, let prev = snapshot {
+                let m = st.margin
+                let size = CGSize(width: w + 2 * m, height: h + 2 * m)
                 let format = UIGraphicsImageRendererFormat.default()
                 format.opaque = true
-                // Something was just drawn and nothing else changed: paint only the new objects over the last picture.
-                let old = snapState
-                let onlyNew = old != nil && snapshot != nil && old!.scale == current.scale && old!.tx == current.tx && old!.ty == current.ty &&
-                    old!.dark == current.dark && old!.w == w && old!.h == h && old!.cache == current.cache &&
-                    old!.parts > 0 && old!.parts < current.parts && snapLayout === core.layout
-                let previous = snapshot
-                let img = UIGraphicsImageRenderer(size: CGSize(width: w, height: h), format: format).image { r in
+                format.scale = prev.scale
+                paintLock.lock()
+                let img = UIGraphicsImageRenderer(size: size, format: format).image { r in
+                    prev.draw(in: CGRect(origin: .zero, size: size))
                     let p = CGPainter(ctx: r.cgContext, canvas: self, pixel: pixel)
-                    if onlyNew, let prev = previous {
-                        prev.draw(in: CGRect(x: 0, y: 0, width: w, height: h))
-                        core.renderAppended(p: p, fromPart: old!.parts, s: core.scale, tx: core.tx, ty: core.ty, dark: core.dark, w: Int32(w), h: Int32(h))
-                    } else {
-                        core.renderView(p: p, s: core.scale, tx: core.tx, ty: core.ty, dark: core.dark, w: Int32(w), h: Int32(h))
-                    }
+                    core.renderAppended(p: p, fromPart: st.parts, s: core.scale, tx: core.tx + Float(m), ty: core.ty + Float(m),
+                                        dark: core.dark, w: Int32(size.width), h: Int32(size.height))
                 }
-                snapLayout = core.layout
-                snapshot = img
-                snapState = current
+                paintLock.unlock()
+                st = SnapState(scale: st.scale, tx: st.tx, ty: st.ty, version: core.version, dark: st.dark, w: w, h: h,
+                               cache: st.cache, parts: core.partCount, margin: m)
+                snapshot = img; snapState = st
                 drawingLayer.contents = img.cgImage
                 drawingLayer.contentsScale = img.scale
             }
-            drawingLayer.frame = bounds
+            // Show the picture moved and scaled to the current view (instant, on the GPU).
+            let k = CGFloat(core.scale / st.scale)
+            let ox = CGFloat(core.tx) - (CGFloat(st.tx) + st.margin) * k
+            let oy = CGFloat(core.ty) - (CGFloat(st.ty) + st.margin) * k
+            drawingLayer.frame = CGRect(x: ox, y: oy, width: (w + 2 * st.margin) * k, height: (h + 2 * st.margin) * k)
+            if st.scale != core.scale || st.tx != core.tx || st.ty != core.ty || st.version != core.version { requestRender() }
+        } else {
+            requestRender()
         }
         CATransaction.commit()
         overlay.setNeedsDisplay()
+    }
+
+    /// Paints a sharp picture of the current view on the background queue (the newest view wins).
+    private func requestRender() {
+        if rendering { return }
+        let w = bounds.width, h = bounds.height
+        guard w > 0, h > 0, core.doc != nil else { return }
+        rendering = true
+        core.prepareView()
+        let m = (min(w, h) * 0.25).rounded()
+        let st = SnapState(scale: core.scale, tx: core.tx, ty: core.ty, version: core.version, dark: core.dark, w: w, h: h,
+                           cache: core.cacheVersion, parts: core.partCount, margin: m)
+        let lay = core.layout
+        let screenScale = window?.screen.scale ?? UIScreen.main.scale
+        let px = pixel
+        renderQueue.async { [weak self] in
+            guard let self = self else { return }
+            let size = CGSize(width: w + 2 * m, height: h + 2 * m)
+            let format = UIGraphicsImageRendererFormat.default()
+            format.opaque = true
+            format.scale = screenScale
+            self.paintLock.lock()
+            let img = UIGraphicsImageRenderer(size: size, format: format).image { r in
+                let p = CGPainter(ctx: r.cgContext, canvas: self, pixel: px)
+                self.core.renderView(p: p, s: st.scale, tx: st.tx + Float(m), ty: st.ty + Float(m), dark: st.dark,
+                                     w: Int32(size.width), h: Int32(size.height))
+            }
+            self.paintLock.unlock()
+            DispatchQueue.main.async {
+                self.rendering = false
+                if self.core.doc != nil {
+                    self.snapshot = img
+                    self.snapState = st
+                    self.snapLayout = lay
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    self.drawingLayer.contents = img.cgImage
+                    self.drawingLayer.contentsScale = img.scale
+                    CATransaction.commit()
+                }
+                self.refresh()
+            }
+        }
     }
 
     func drawOverlay(_ ctx: CGContext) {
@@ -435,7 +490,7 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
             ctx.saveGState()
             ctx.translateBy(x: c.x - f.x * 3, y: c.y - f.y * 3)
             ctx.scaleBy(x: 3, y: 3)
-            snap.draw(in: bounds)
+            snap.draw(in: drawingLayer.frame)
             ctx.restoreGState()
         }
         ctx.setStrokeColor(UIColor(red: 0, green: 0.9, blue: 0.46, alpha: 1).cgColor)
@@ -451,6 +506,7 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
 
     /// The drawing as it is now on screen (no overlays), at 2x size.
     func exportImage() -> UIImage {
+        paintLock.lock(); defer { paintLock.unlock() }
         let w = bounds.width, h = bounds.height
         let format = UIGraphicsImageRendererFormat.default()
         format.scale = 2
@@ -466,6 +522,8 @@ final class CadCanvasView: UIView, UIGestureRecognizerDelegate {
     /// 1: small JPEG picture at 200 dpi; 2: vector lines, only those on the page.
     func exportPDF(to url: URL, paper: CGSize = CGSize(width: 595, height: 842), landscape: Bool? = nil,
                    mono: Bool = false, whole: Bool = false, quality: Int = 0) throws {
+        // the screen's background painter waits meanwhile (black-and-white and area settings are shared)
+        paintLock.lock(); defer { paintLock.unlock() }
         let w = max(bounds.width, 1), h = max(bounds.height, 1)
         let land = landscape ?? core.pdfAreaLandscape()?.boolValue ?? (w >= h)
         let long = max(paper.width, paper.height), short = min(paper.width, paper.height)

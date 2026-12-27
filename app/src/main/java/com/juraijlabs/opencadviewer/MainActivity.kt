@@ -402,7 +402,7 @@ class MainActivity : AppCompatActivity() {
                 val isDwg = magic.startsWith("AC1") || magic.startsWith("AC2") || magic.startsWith("MC0")
                 val isPdf = magic.startsWith("%PDF") || src.inputStream().use { s -> val b = ByteArray(1024); val n = s.read(b); n > 0 && String(b, 0, n, Charsets.ISO_8859_1).contains("%PDF-") }
                 when {
-                    isDwg -> runOnUiThread { convertDwg(src, File(dir, "converted.dxf")) }
+                    isDwg -> runOnUiThread { convertDwg(src, dir) }
                     isPdf -> importPdf(src)
                     else -> parse(src, false)
                 }
@@ -412,14 +412,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun convertDwg(src: File, out: File) {
+    /**
+     * DWG: LibreDWG hands the drawing over as binary DXF (much quicker, exact numbers). If that fails on some
+     * file, it is read again the older way, through text DXF.
+     */
+    private fun convertDwg(src: File, dir: File) {
         status.text = "Reading DWG…"
-        DwgConverter(this).convert(src, out) { code, err ->
-            when {
-                err != null -> fail(err)
-                code != 0 -> fail("This DWG could not be read (error $code). If it was saved by a very new AutoCAD, save it as DWG 2018 or DXF and try again.")
-                else -> exec.execute { parse(out, true) }
+        val bin = File(dir, "converted.dxb")
+        fun viaText() {
+            bin.delete()
+            val out = File(dir, "converted.dxf")
+            DwgConverter(this).convert(src, out, false) { code, err ->
+                when {
+                    err != null -> fail(err)
+                    code != 0 -> fail("This DWG could not be read (error $code). If it was saved by a very new AutoCAD, save it as DWG 2018 or DXF and try again.")
+                    else -> exec.execute { parse(out, true) }
+                }
             }
+        }
+        DwgConverter(this).convert(src, bin, true) { code, err ->
+            if (err == null && code == 0 && bin.length() > 0) exec.execute { parse(bin, true) { runOnUiThread { viaText() } } }
+            else viaText()
         }
     }
 
@@ -448,7 +461,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Runs on the background thread. */
-    private fun parse(file: File, fromDwg: Boolean) {
+    private fun parse(file: File, fromDwg: Boolean, otherWay: (() -> Unit)? = null) {
         try {
             val doc = DxfReader.read(file.readBytes())
             for (e in doc.entities) if (!doc.hidden(e)) doc.primsOf(e)
@@ -471,6 +484,7 @@ class MainActivity : AppCompatActivity() {
         } catch (e: OutOfMemoryError) {
             fail("This drawing is too large to open on this phone.")
         } catch (t: Throwable) {
+            if (otherWay != null) { otherWay(); return }
             val why = t.message ?: "Could not open the drawing"
             fail(if (fromDwg) "$why\n\n(The file is a DWG; this happened after LibreDWG converted it.)" else "$why\n\n(The file was opened as DXF.)")
         }

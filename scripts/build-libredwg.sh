@@ -21,6 +21,8 @@ if [ ! -d "$SRC/.git" ]; then
   git -C "$SRC" fetch -q --depth 1 origin "$COMMIT"
   git -C "$SRC" checkout -q FETCH_HEAD
 fi
+# Our small fixes to LibreDWG (binary DXF block names); safe to run more than once.
+python3 "$ROOT/scripts/patch-libredwg.py" "$SRC"
 
 for ABI in arm64-v8a armeabi-v7a; do
   OUT="$DEST/$ABI"
